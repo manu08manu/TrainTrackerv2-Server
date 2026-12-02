@@ -79,11 +79,11 @@ fun dayRunLikePattern(date: String): String {
     return (1..7).joinToString("") { if (it == dow) "1" else "_" }
 }
 
-fun scheduleDateScope(date: String): Op<Boolean> =
-    ((Schedules.scheduleStartDate lessEq date) and
-        (Schedules.scheduleEndDate greaterEq date) and
-        (Schedules.daysRun like dayRunLikePattern(date))) or
-        (Schedules.scheduleDate eq "")
+fun scheduleDateScope(date: String, table: ScheduleRows = Schedules): Op<Boolean> =
+    ((table.scheduleStartDate lessEq date) and
+        (table.scheduleEndDate greaterEq date) and
+        (table.daysRun like dayRunLikePattern(date))) or
+        (table.scheduleDate eq "")
 
 fun scheduleDateScopeArgs(date: String): List<String> = listOf(date, date, dayRunLikePattern(date))
 

@@ -5,6 +5,7 @@ import com.traintracker.server.reference.CorpusLookup
 import com.traintracker.server.reference.ScheduleCancellations
 import com.traintracker.server.database.Allocations
 import com.traintracker.server.database.AppDatabase
+import com.traintracker.server.database.ScheduleRows
 import com.traintracker.server.database.Schedules
 import com.traintracker.server.database.activationsFor
 import com.traintracker.server.database.effectiveDateFor
@@ -31,7 +32,7 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 internal val STP_PRIORITY: Map<Char, Int> = mapOf('N' to 0, 'O' to 1, 'P' to 2, 'C' to 3)
 
 /** Lower is stronger; unknown indicators rank last. */
-internal fun stpRank(row: ResultRow): Int = STP_PRIORITY[row[Schedules.stpIndicator]] ?: 99
+internal fun stpRank(row: ResultRow, table: ScheduleRows = Schedules): Int = STP_PRIORITY[row[table.stpIndicator]] ?: 99
 
 /** Per uid, the origin row (or else any row) of its strongest STP variant; uids whose strongest variant is a cancellation are dropped. */
 private fun bestOriginRows(rows: List<ResultRow>): List<ResultRow> = rows.groupBy { it[Schedules.uid] }.values.mapNotNull { group ->
@@ -230,8 +231,12 @@ internal fun queryByHeadcode(headcode: String, date: String = LocalDate.now().to
     val rows = Schedules.selectAll().where {
         (Schedules.headcode eq headcode) and scheduleDateScope(effectiveDateFor(date))
     }.orderBy(Schedules.stopSequence, SortOrder.ASC).toList()
-    if (rows.isEmpty()) return@transaction emptyList()
-    searchResults(bestOriginRows(rows), date)
+    val scheduled = if (rows.isEmpty()) emptyList() else searchResults(bestOriginRows(rows), date)
+    val archived = archivedHeadcodeServices(headcode, date, scheduled.map { it.uid }.toSet())
+    if (archived.isEmpty()) return@transaction scheduled
+
+    val associations = buildAssociationContext(archived.map { it.uid }.toSet())
+    (scheduled + archived.map { applyAssociations(it, associations) }).sortedBy { it.scheduledTime }
 }
 
 /** Services (one row each) with reported times and cancellations, platforms, origin/destination and associations. */

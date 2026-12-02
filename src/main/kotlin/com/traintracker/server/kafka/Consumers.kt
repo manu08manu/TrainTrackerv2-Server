@@ -172,8 +172,12 @@ object VstpConsumer {
                     val stops = ScheduleParser.parseVstpSchedule(schedule)
                     if (stops.isEmpty()) return
                     transaction {
-                        deleteSchedule(uid, stp, startDate, endDate)
-                        insertStops(stops) { it.scheduleStartDate }
+                        // Replace the whole key so no stops from the previous route survive.
+                        Schedules.deleteWhere {
+                            (Schedules.uid eq uid) and (Schedules.stpIndicator eq stp) and
+                                (Schedules.scheduleStartDate eq startDate)
+                        }
+                        insertStops(stops, isVstp = true) { it.scheduleStartDate }
                     }
                     log.info("VSTP Create: uid=$uid stp=$stp ${stops.size} stops upserted")
                 }
@@ -186,6 +190,7 @@ object VstpConsumer {
 
     private fun deleteSchedule(uid: String, stp: Char, startDate: String, endDate: String): Int = Schedules.deleteWhere {
         (Schedules.uid eq uid) and (Schedules.stpIndicator eq stp) and
-            (Schedules.scheduleStartDate eq startDate) and (Schedules.scheduleEndDate eq endDate)
+            (Schedules.scheduleStartDate eq startDate) and (Schedules.scheduleEndDate eq endDate) and
+            Schedules.vstpOrPossibleLegacyVstp()
     }
 }

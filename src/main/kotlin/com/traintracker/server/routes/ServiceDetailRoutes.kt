@@ -6,6 +6,8 @@ import com.traintracker.server.reference.ScheduleCancellations
 import com.traintracker.server.database.Allocations
 import com.traintracker.server.database.AppDatabase
 import com.traintracker.server.database.CANCELLED_ONLY_SQL
+import com.traintracker.server.database.ScheduleRows
+import com.traintracker.server.database.ScheduleVersions
 import com.traintracker.server.database.Schedules
 import com.traintracker.server.database.activationsFor
 import com.traintracker.server.database.query
@@ -192,42 +194,111 @@ private fun JdbcTransaction.currentHeadcode(uid: String, svcDate: String, schedu
         ) { it.getString(1) }
         ?: scheduled
 
-/** The calling points of a service on a date, with live times, cancellations, delays, platforms and TD-only points. */
-private fun JdbcTransaction.serviceRoute(uid: String, atCrs: String, svcDate: String): ServiceRoute {
-    val allRows = Schedules.selectAll().where { (Schedules.uid eq uid) and scheduleDateScope(svcDate) }
-        .orderBy(Schedules.stopSequence, SortOrder.ASC).toList()
-    val rows = trimToDestination(selectVariantRows(allRows, atCrs))
+private fun JdbcTransaction.serviceScheduleRows(uid: String, atCrs: String, svcDate: String): List<ResultRow> {
+    val allRows = ScheduleVersions.selectAll().where { (ScheduleVersions.uid eq uid) and scheduleDateScope(svcDate, ScheduleVersions) }
+        .orderBy(ScheduleVersions.stopSequence, SortOrder.ASC).toList()
+    return trimToDestination(selectVariantRows(latestScheduleVersions(allRows, svcDate), atCrs, ScheduleVersions), ScheduleVersions)
+}
 
-    val headcode = rows.firstOrNull()?.get(Schedules.headcode) ?: ""
+/** Summaries for archived timetable matches missing from the current timetable search. */
+internal fun JdbcTransaction.archivedHeadcodeServices(
+    headcode: String,
+    date: String,
+    existingUids: Set<String>,
+): List<ServiceResponse> {
+    val scope = scheduleDateScope(date, ScheduleVersions)
+    val candidates = ScheduleVersions.selectAll().where {
+        (ScheduleVersions.headcode eq headcode) and (ScheduleVersions.isHistory eq true) and scope
+    }.map { it[ScheduleVersions.uid] }.toSet() - existingUids
+
+    return candidates.mapNotNull { uid ->
+        val rows = serviceScheduleRows(uid, "", date)
+        if (rows.firstOrNull()?.get(ScheduleVersions.headcode) != headcode) return@mapNotNull null
+
+        val route = serviceRoute(uid, "", date, rows)
+        val points = route.callingPoints
+        val origin = points.firstOrNull { it.stopType == "LO" }
+            ?: points.firstOrNull()
+            ?: return@mapNotNull null
+        val destination = points.lastOrNull { it.stopType == "LT" } ?: points.last()
+
+        ServiceResponse(
+            uid = uid,
+            headcode = headcode,
+            atocCode = route.tocCode,
+            scheduledTime = origin.scheduledTime,
+            scheduledArrival = origin.scheduledArrival,
+            scheduledDeparture = origin.scheduledDeparture,
+            platform = origin.platform,
+            platformConfirmed = origin.platformConfirmed,
+            bookedPlatform = origin.bookedPlatform,
+            isPass = origin.isPass,
+            stopType = origin.stopType,
+            originTiploc = origin.tiploc,
+            destTiploc = destination.tiploc,
+            originCrs = origin.crs,
+            destCrs = destination.crs,
+            actualTime = origin.actualTime.takeUnless { origin.isPredicted }.orEmpty(),
+            isCancelled = points.all { it.isCancelled },
+            cancelReason = points.firstNotNullOfOrNull { it.cancelReason },
+            originName = origin.name,
+            destName = destination.name,
+            isRunning = points.any { it.actualTime.isNotEmpty() && !it.isPredicted },
+            serviceDate = date,
+        )
+    }
+}
+
+/** The calling points of a service on a date, with live times, cancellations, delays, platforms and TD-only points. */
+private fun JdbcTransaction.serviceRoute(
+    uid: String,
+    atCrs: String,
+    svcDate: String,
+    rows: List<ResultRow> = serviceScheduleRows(uid, atCrs, svcDate),
+): ServiceRoute {
+
+    val headcode = rows.firstOrNull()?.get(ScheduleVersions.headcode) ?: ""
     val tdOverlay = TdOverlay.load(headcode, svcDate)
     val timetableCancelled = ScheduleCancellations.isCancelled(uid, svcDate)
     val firstRow = rows.firstOrNull()
-    val tocCode = firstRow?.let { CorpusLookup.operatorForTsc(it[Schedules.tsc]) } ?: ""
-    firstRow?.let { CorpusLookup.recordMissingTscIfNoOverride(it[Schedules.tsc], headcode, uid) }
+    val tocCode = firstRow?.let { CorpusLookup.operatorForTsc(it[ScheduleVersions.tsc]) } ?: ""
+    firstRow?.let { CorpusLookup.recordMissingTscIfNoOverride(it[ScheduleVersions.tsc], headcode, uid) }
     val moves = if (headcode.any { it.isLetterOrDigit() }) movementTimes(uid, svcDate, tdOverlay) else MovementTimes()
 
     val (changes, movedOrigin, movedOriginReason, cutShort) = locationChanges(uid, svcDate)
-    val tiplocs = rows.map { it[Schedules.tiploc] }.toSet() + changes.values + listOfNotNull(cutShort?.to)
+    val tiplocs = rows.map { it[ScheduleVersions.tiploc] }.toSet() + changes.values + listOfNotNull(cutShort?.to)
     val tiplocNames = CorpusLookup.namesFromTiplocs(tiplocs)
     CorpusLookup.recordMissingFromNames(tiplocs, headcode, uid)
 
     val darwinDb = AppDatabase.darwinPlatforms(uid, tiplocs, svcDate)
     val movementPlatforms = AppDatabase.movementPlatforms(listOf(uid), svcDate)
     val ttCancelled = timetableCancelled && moves.arrivals.isEmpty() && moves.departures.isEmpty()
+    fun callTiploc(row: ResultRow): String {
+        val booked = row[ScheduleVersions.tiploc]
+        return changes[booked] ?: booked
+    }
+
+    fun callCrs(row: ResultRow): String? {
+        val tiploc = callTiploc(row)
+        return row[ScheduleVersions.crs]?.takeIf {
+            tiploc == row[ScheduleVersions.tiploc] && it.isNotEmpty()
+        } ?: CorpusLookup.crsFromTiploc(tiploc)
+    }
+
     val cps = rows.map { row ->
-        val booked = row[Schedules.tiploc]
+        val booked = row[ScheduleVersions.tiploc]
         val tiploc = changes[booked] ?: booked
-        val bookedPlatform = row[Schedules.platform].takeIf { tiploc == booked }
-        val crs = (if (tiploc == booked) row[Schedules.crs]?.takeIf { it.isNotEmpty() } else null) ?: CorpusLookup.crsFromTiploc(tiploc)
-        val scht = row[Schedules.scheduledTime]
-        val schedArr = row[Schedules.scheduledArrival]
-        val schedDep = row[Schedules.scheduledDeparture]
-        val wttArr = row.getOrNull(Schedules.wttArrival)
-        val wttDep = row.getOrNull(Schedules.wttDeparture)
+        val bookedPlatform = row[ScheduleVersions.platform].takeIf { tiploc == booked }
+        val crs = callCrs(row)
+        val scht = row[ScheduleVersions.scheduledTime]
+        val schedArr = row[ScheduleVersions.scheduledArrival]
+        val schedDep = row[ScheduleVersions.scheduledDeparture]
+        val wttArr = row.getOrNull(ScheduleVersions.wttArrival)
+        val wttDep = row.getOrNull(ScheduleVersions.wttDeparture)
         val exactMove = moves.latest[scht] ?: crs?.let { moves.latest["$it|$scht"] }
         // No exact report with a time (or only a cancellation): the nearest report here (arrival at the
         // terminus, departure elsewhere).
-        val terminus = row[Schedules.stopType] == "LT"
+        val terminus = row[ScheduleVersions.stopType] == "LT"
         val near = if (exactMove?.first.isNullOrEmpty()) {
             moves.nearest(crs, if (terminus) schedArr ?: scht else schedDep ?: scht, if (terminus) "ARRIVAL" else "DEPARTURE")
         } else {
@@ -246,8 +317,8 @@ private fun JdbcTransaction.serviceRoute(uid: String, atCrs: String, svcDate: St
             platform,
             confirmed,
             bookedPlatform,
-            row[Schedules.isPass],
-            row[Schedules.stopType],
+            row[ScheduleVersions.isPass],
+            row[ScheduleVersions.stopType],
             exactMove?.first?.ifEmpty { null } ?: near?.actual ?: "",
             moves.arrivals.at(wttArr, crs) ?: moves.arrivals.at(schedArr, crs) ?: nearArr?.actual ?: "",
             moves.departures.at(wttDep, crs) ?: moves.departures.at(schedDep, crs) ?: moves.departures.at(scht, crs) ?: nearDep?.actual ?: "",
@@ -271,98 +342,115 @@ private fun JdbcTransaction.serviceRoute(uid: String, atCrs: String, svcDate: St
     return ServiceRoute(currentHeadcode(uid, svcDate, headcode), tocCode, tiplocNames, withPoints, movedOrigin, movedOriginReason, cutShort?.to)
 }
 
+/** Select the latest available version of each CIF schedule as of the requested service date. */
+private fun latestScheduleVersions(rows: List<ResultRow>, serviceDate: String): List<ResultRow> =
+    rows.groupBy { row ->
+        listOf(row[ScheduleVersions.uid], row[ScheduleVersions.stpIndicator].toString(), row[ScheduleVersions.scheduleStartDate])
+    }.values.flatMap { versions ->
+        val dates = versions.map { it[ScheduleVersions.scheduleDate] }.distinct()
+        val prior = dates.filter { it.isNotEmpty() && it <= serviceDate }
+        val selected = when {
+            prior.isNotEmpty() -> prior.maxOrNull()!!
+            dates.contains("") -> ""
+            else -> dates.minOrNull() ?: ""
+        }
+        versions.filter { it[ScheduleVersions.scheduleDate] == selected }
+            .groupBy { it[ScheduleVersions.stopSequence] }
+            .values.map { stopVersions -> stopVersions.minBy { if (it[ScheduleVersions.isHistory]) 1 else 0 } }
+    }
+
 /**
  * The schedule rows to show: the strongest STP variant (or, when a station was requested and the strongest
  * variant starts elsewhere, the strongest one starting there). A partial overlay is completed from the
  * permanent schedule.
  */
-private fun selectVariantRows(rows: List<ResultRow>, atCrs: String): List<ResultRow> {
-    val bestRank = rows.minOfOrNull { stpRank(it) }
-    var bestRows = rows.filter { stpRank(it) == bestRank }
+private fun selectVariantRows(rows: List<ResultRow>, atCrs: String, table: ScheduleRows): List<ResultRow> {
+    val bestRank = rows.minOfOrNull { stpRank(it, table) }
+    var bestRows = rows.filter { stpRank(it, table) == bestRank }
     if (atCrs.isNotEmpty()) {
-        val hasLo = bestRows.any { it[Schedules.stopType] == "LO" }
-        val hasLoHere = bestRows.any { it[Schedules.stopType] == "LO" && it[Schedules.crs] == atCrs }
+        val hasLo = bestRows.any { it[table.stopType] == "LO" }
+        val hasLoHere = bestRows.any { it[table.stopType] == "LO" && it[table.crs] == atCrs }
         if (hasLo && !hasLoHere) {
             val bestStp = STP_PRIORITY.entries.find { it.value == bestRank }?.key
             val altStp = STP_PRIORITY.entries.sortedBy { it.value }.map { it.key }.firstOrNull { stp ->
-                stp != bestStp && rows.any { it[Schedules.stpIndicator] == stp && it[Schedules.stopType] == "LO" && it[Schedules.crs] == atCrs }
+                stp != bestStp && rows.any { it[table.stpIndicator] == stp && it[table.stopType] == "LO" && it[table.crs] == atCrs }
             }
-            if (altStp != null) bestRows = rows.filter { it[Schedules.stpIndicator] == altStp }
+            if (altStp != null) bestRows = rows.filter { it[table.stpIndicator] == altStp }
         }
     }
-    val chosenStp = bestRows.firstOrNull()?.get(Schedules.stpIndicator)?.takeIf { it in STP_PRIORITY }
-    return if (chosenStp != null && chosenStp != 'P') completeOverlay(bestRows, rows) else bestRows
+    val chosenStp = bestRows.firstOrNull()?.get(table.stpIndicator)?.takeIf { it in STP_PRIORITY }
+    return if (chosenStp != null && chosenStp != 'P') completeOverlay(bestRows, rows, table) else bestRows
 }
 
 /** Fills in the parts of the route an overlay (or VSTP) leaves out, from the permanent schedule. */
-private fun completeOverlay(overlay: List<ResultRow>, rows: List<ResultRow>): List<ResultRow> {
-    val hasLo = overlay.any { it[Schedules.stopType] == "LO" }
-    val hasLt = overlay.any { it[Schedules.stopType] == "LT" }
-    val hasLi = overlay.any { it[Schedules.stopType] == "LI" }
-    val pRows = rows.filter { it[Schedules.stpIndicator] == 'P' }.sortedBy { it[Schedules.scheduledTime] }
+private fun completeOverlay(overlay: List<ResultRow>, rows: List<ResultRow>, table: ScheduleRows): List<ResultRow> {
+    val hasLo = overlay.any { it[table.stopType] == "LO" }
+    val hasLt = overlay.any { it[table.stopType] == "LT" }
+    val hasLi = overlay.any { it[table.stopType] == "LI" }
+    val pRows = rows.filter { it[table.stpIndicator] == 'P' }.sortedBy { it[table.scheduledTime] }
     return when {
         // Overlay is only a new terminus: the permanent route up to it.
         !hasLo && !hasLi && hasLt -> {
-            val oLt = overlay.first { it[Schedules.stopType] == "LT" }
-            val cutIdx = pRows.indexOfFirst { it[Schedules.tiploc] == oLt[Schedules.tiploc] }
-            if (cutIdx >= 0) pRows.subList(0, cutIdx) + oLt else pRows.filter { it[Schedules.stopType] != "LT" } + oLt
+            val oLt = overlay.first { it[table.stopType] == "LT" }
+            val cutIdx = pRows.indexOfFirst { it[table.tiploc] == oLt[table.tiploc] }
+            if (cutIdx >= 0) pRows.subList(0, cutIdx) + oLt else pRows.filter { it[table.stopType] != "LT" } + oLt
         }
         // Overlay is a set of intermediate points.
         !hasLo && !hasLt -> {
-            val overridden = overlay.map { it[Schedules.tiploc] }.toSet()
-            val overlapsPermanent = pRows.any { it[Schedules.tiploc] in overridden }
-            val onlyPassingPoints = overlay.all { it[Schedules.crs].isNullOrEmpty() && it[Schedules.isPass] }
+            val overridden = overlay.map { it[table.tiploc] }.toSet()
+            val overlapsPermanent = pRows.any { it[table.tiploc] in overridden }
+            val onlyPassingPoints = overlay.all { it[table.crs].isNullOrEmpty() && it[table.isPass] }
             if (onlyPassingPoints || overlapsPermanent) {
-                (overlay + pRows.filter { it[Schedules.tiploc] !in overridden }).sortedBy { it[Schedules.scheduledTime] }
+                (overlay + pRows.filter { it[table.tiploc] !in overridden }).sortedBy { it[table.scheduledTime] }
             } else {
-                val oLast = overlay.maxOf { it[Schedules.scheduledTime] }
-                val pAfterByTime = pRows.filter { it[Schedules.scheduledTime] > oLast }
-                val pAfterTiplocs = pAfterByTime.map { it[Schedules.tiploc] }.toSet()
-                val firstPAfterIdx = pRows.indexOfFirst { it[Schedules.tiploc] in pAfterTiplocs }
+                val oLast = overlay.maxOf { it[table.scheduledTime] }
+                val pAfterByTime = pRows.filter { it[table.scheduledTime] > oLast }
+                val pAfterTiplocs = pAfterByTime.map { it[table.tiploc] }.toSet()
+                val firstPAfterIdx = pRows.indexOfFirst { it[table.tiploc] in pAfterTiplocs }
                 val pBeforeCandidate = if (firstPAfterIdx > 0) pRows.subList(0, firstPAfterIdx) else emptyList()
-                val pBeforeHasStations = pBeforeCandidate.any { it[Schedules.stopType] == "LI" && !it[Schedules.crs].isNullOrEmpty() }
-                val pBefore = if (pBeforeHasStations) pBeforeCandidate.filter { it[Schedules.stopType] == "LO" } else pBeforeCandidate
+                val pBeforeHasStations = pBeforeCandidate.any { it[table.stopType] == "LI" && !it[table.crs].isNullOrEmpty() }
+                val pBefore = if (pBeforeHasStations) pBeforeCandidate.filter { it[table.stopType] == "LO" } else pBeforeCandidate
                 val pAfter = if (firstPAfterIdx >= 0) pRows.subList(firstPAfterIdx, pRows.size) else pAfterByTime
-                val overlayCrs = overlay.mapNotNull { it[Schedules.crs].takeIf { c -> !c.isNullOrEmpty() } }.toSet()
-                val notInOverlay = { r: ResultRow -> r[Schedules.crs].isNullOrEmpty() || r[Schedules.crs] !in overlayCrs }
+                val overlayCrs = overlay.mapNotNull { it[table.crs].takeIf { c -> !c.isNullOrEmpty() } }.toSet()
+                val notInOverlay = { r: ResultRow -> r[table.crs].isNullOrEmpty() || r[table.crs] !in overlayCrs }
                 pBefore.filter(notInOverlay) + overlay + pAfter.filter(notInOverlay)
             }
         }
         // Overlay has its own origin but no intermediate points: borrow the permanent ones between its origin and terminus.
         hasLo && !hasLi -> {
-            val oLo = overlay.first { it[Schedules.stopType] == "LO" }
-            val oLoTime = oLo[Schedules.scheduledTime]
-            val oLtTime = overlay.firstOrNull { it[Schedules.stopType] == "LT" }?.get(Schedules.scheduledTime)
-            val oOriginTiploc = oLo[Schedules.tiploc]
-            fun pIndex(tiploc: String) = pRows.indexOfFirst { it[Schedules.tiploc] == tiploc }
+            val oLo = overlay.first { it[table.stopType] == "LO" }
+            val oLoTime = oLo[table.scheduledTime]
+            val oLtTime = overlay.firstOrNull { it[table.stopType] == "LT" }?.get(table.scheduledTime)
+            val oOriginTiploc = oLo[table.tiploc]
+            fun pIndex(tiploc: String) = pRows.indexOfFirst { it[table.tiploc] == tiploc }
             val originIdx = pIndex(oOriginTiploc)
             val pLi = pRows.filter { row ->
-                row[Schedules.stopType] == "LI" && row[Schedules.tiploc] != oOriginTiploc &&
-                    (if (originIdx >= 0) pIndex(row[Schedules.tiploc]) > originIdx else row[Schedules.scheduledTime] > oLoTime) &&
-                    (oLtTime == null || row[Schedules.scheduledTime] < oLtTime)
+                row[table.stopType] == "LI" && row[table.tiploc] != oOriginTiploc &&
+                    (if (originIdx >= 0) pIndex(row[table.tiploc]) > originIdx else row[table.scheduledTime] > oLoTime) &&
+                    (oLtTime == null || row[table.scheduledTime] < oLtTime)
             }
-            val pLt = if (!hasLt) pRows.filter { it[Schedules.stopType] == "LT" } else emptyList()
+            val pLt = if (!hasLt) pRows.filter { it[table.stopType] == "LT" } else emptyList()
             (overlay + pLi + pLt).sortedBy { row ->
-                if (row[Schedules.tiploc] == oOriginTiploc) originIdx else pIndex(row[Schedules.tiploc]).takeIf { it >= 0 } ?: Int.MAX_VALUE
+                if (row[table.tiploc] == oOriginTiploc) originIdx else pIndex(row[table.tiploc]).takeIf { it >= 0 } ?: Int.MAX_VALUE
             }
         }
-        else -> overlay.sortedBy { it[Schedules.scheduledTime] }
+        else -> overlay.sortedBy { it[table.scheduledTime] }
     }
 }
 
 /** Orders rows from the origin (across midnight) and ends them at the terminus, dropping earlier visits to it. */
-private fun trimToDestination(rows: List<ResultRow>): List<ResultRow> {
-    val destTiploc = rows.firstOrNull { it[Schedules.stopType] == "LT" }?.get(Schedules.tiploc)
-        ?: return rows.sortedBy { it[Schedules.scheduledTime] }
-    val loT = rows.firstOrNull { it[Schedules.stopType] == "LO" }?.get(Schedules.scheduledTime) ?: "00:00"
-    val ltT = rows.firstOrNull { it[Schedules.stopType] == "LT" }?.get(Schedules.scheduledTime) ?: "23:59"
-    val sorted = if (loT > ltT) rows.sortedFromClock(loT) { it[Schedules.scheduledTime] } else rows
+private fun trimToDestination(rows: List<ResultRow>, table: ScheduleRows): List<ResultRow> {
+    val destTiploc = rows.firstOrNull { it[table.stopType] == "LT" }?.get(table.tiploc)
+        ?: return rows.sortedBy { it[table.scheduledTime] }
+    val loT = rows.firstOrNull { it[table.stopType] == "LO" }?.get(table.scheduledTime) ?: "00:00"
+    val ltT = rows.firstOrNull { it[table.stopType] == "LT" }?.get(table.scheduledTime) ?: "23:59"
+    val sorted = if (loT > ltT) rows.sortedFromClock(loT) { it[table.scheduledTime] } else rows
     fun terminusIndex(list: List<ResultRow>) =
-        list.indexOfFirst { it[Schedules.tiploc] == destTiploc && it[Schedules.stopType] == "LT" }
-            .let { if (it < 0) list.indexOfFirst { r -> r[Schedules.tiploc] == destTiploc } else it }
+        list.indexOfFirst { it[table.tiploc] == destTiploc && it[table.stopType] == "LT" }
+            .let { if (it < 0) list.indexOfFirst { r -> r[table.tiploc] == destTiploc } else it }
     val ltIndex = terminusIndex(sorted)
     val deduped = sorted.filterIndexed { i, r ->
-        r[Schedules.tiploc] != destTiploc || r[Schedules.stopType] == "LT" || r[Schedules.stopType] == "LO" || i == ltIndex
+        r[table.tiploc] != destTiploc || r[table.stopType] == "LT" || r[table.stopType] == "LO" || i == ltIndex
     }
     val finalIdx = terminusIndex(deduped)
     return if (finalIdx >= 0) deduped.subList(0, finalIdx + 1) else deduped

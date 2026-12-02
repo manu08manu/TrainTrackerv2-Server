@@ -8,15 +8,12 @@ SNAP="$SNAPDIR/name_snapshot_$(date +%Y%m%d).tsv"
 WEEK_AGO="$SNAPDIR/name_snapshot_$(date -d '7 days ago' +%Y%m%d).tsv"
 [ -f "$WEEK_AGO" ] || WEEK_AGO=""
 REPORT=~/traintracker-backend/logs/name_changes.log
-F=/tmp/name_watch_daily.gz
+F=/opt/traintracker/schedule_tiplocs.txt  # TIPLOC directory maintained by the app
 
-CACHE=/opt/traintracker/schedule_cache.gz
-source "$(dirname "$0")/schedule_cache.sh"
-download_schedule_to "$CACHE" "$F" "$REPORT" || exit 1
-[ "$(stat -c%s "$F")" -lt 1000000 ] && { echo "$(date '+%F %T') download failed" >> "$REPORT"; rm -f "$F"; exit 1; }
+[ -s "$F" ] || { echo "$(date '+%F %T') $F missing or empty" >> "$REPORT"; exit 1; }
 
 python3 - "$WEEK_AGO" "$SNAP" "$REPORT" "$F" << 'PY'
-import gzip, json, sqlite3, sys, os, datetime
+import sqlite3, sys, os, datetime
 prev_path, snap_path, report_path, schedule_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 
 con = sqlite3.connect("file:/opt/traintracker/traintracker.db?mode=ro", uri=True)
@@ -24,14 +21,13 @@ watched = {r[0] for r in con.execute("SELECT tiploc FROM location_overrides")}
 con.close()
 
 current = {}
-with gzip.open(schedule_path, "rt") as f:
+with open(schedule_path, "rt") as f:
     for line in f:
-        if '"TiplocV1"' not in line: continue
-        t = json.loads(line)["TiplocV1"]
-        tip = t["tiploc_code"].strip()
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) != 3: continue
+        tip, desc, crs = fields
         if tip in watched:
-            current[tip] = ((t.get("tps_description") or "").strip(),
-                            (t.get("crs_code") or "").strip())
+            current[tip] = (desc, crs)
 
 old = {}
 if prev_path and os.path.exists(prev_path):
@@ -84,7 +80,6 @@ with open(snap_path, "w") as s:
         s.write(f"{tip}\t{desc}\t{crs}\n")
 PY
 find "$SNAPDIR" -name "name_snapshot_*.tsv" -mtime +8 -delete
-rm -f "$F"
 
 # Prune log entries older than 90 days (blocks are grouped under a dated
 # header/standalone line; any line lacking its own date inherits the most

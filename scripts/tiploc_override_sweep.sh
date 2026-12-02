@@ -5,24 +5,17 @@ set -u
 
 DB=/opt/traintracker/traintracker.db
 REPORT=/home/opc/traintracker-backend/logs/tiploc_override_sweep.log
-F=/tmp/tiploc_sweep_daily.gz
-CACHE="${CACHE_OVERRIDE:-/opt/traintracker/schedule_cache.gz}"
+F=/opt/traintracker/schedule_tiplocs.txt  # TIPLOC directory maintained by the app
 GRACE_DAYS=30
 
 mkdir -p "$(dirname "$REPORT")"
 
-source "$(dirname "$0")/schedule_cache.sh"
-download_schedule_to "$CACHE" "$F" "$REPORT"
-
-if [ ! -f "$F" ] || [ "$(stat -c%s "$F")" -lt 1000000 ]; then
-    echo "$(date '+%F %T') download failed / cache missing - sweep skipped" >> "$REPORT"
-    rm -f "$F"
+if [ ! -s "$F" ]; then
+    echo "$(date '+%F %T') $F missing or empty - sweep skipped" >> "$REPORT"
     exit 1
 fi
 
 python3 - "$DB" "$REPORT" "$F" "$GRACE_DAYS" << 'PY'
-import gzip
-import json
 import sqlite3
 import sys
 import datetime
@@ -39,13 +32,11 @@ today = datetime.date.today()
 
 current_tiplocs = set()
 
-with gzip.open(schedule_path, "rt") as f:
+with open(schedule_path, "rt") as f:
     for line in f:
-        if '"TiplocV1"' not in line:
-            continue
-
-        t = json.loads(line)["TiplocV1"]
-        current_tiplocs.add(t["tiploc_code"].strip())
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) == 3:
+            current_tiplocs.add(fields[0])
 
 con = sqlite3.connect(db_path)
 
@@ -254,4 +245,3 @@ with open(path, "w") as f:
     f.writelines(kept)
 PY2
 
-rm -f "$F"

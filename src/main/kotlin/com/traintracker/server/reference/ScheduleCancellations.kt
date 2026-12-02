@@ -40,6 +40,20 @@ object ScheduleCancellations {
         synchronized(pending) { pending.add(Window(uid, start, end, days)) }
     }
 
+    private val ISO_DATE = Regex("\\d{4}-\\d{2}-\\d{2}")
+
+    /** Applies one daily CIF add, revision or deletion. A CIF delete carries only uid, start date and STP, so rows match on uid + start. */
+    fun applyCifUpdate(uid: String, start: String, end: String?, days: String?, action: Char) {
+        if (uid.isEmpty() || uid.length > 6 || !uid.all { it.isLetterOrDigit() } || !start.matches(ISO_DATE)) return
+        val insert = action != 'D' && end != null && end.matches(ISO_DATE) && end >= LocalDate.now().toString() &&
+            days != null && days.length == 7 && days.all { it == '0' || it == '1' }
+        transaction {
+            exec("DELETE FROM schedule_cancellations WHERE uid='$uid' AND start_date='$start'")
+            if (insert) exec("INSERT OR IGNORE INTO schedule_cancellations (uid, start_date, end_date, days) VALUES ('$uid','$start','$end','$days')")
+        }
+        cache.set(null)
+    }
+
     /** Replaces the stored windows with those collected since begin(). */
     fun persist() {
         val list = synchronized(pending) { ArrayList(pending) }

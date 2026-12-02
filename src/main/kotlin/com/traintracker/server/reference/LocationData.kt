@@ -55,8 +55,8 @@ object LocationData {
         val names: Map<String, String>
     )
 
-    /** The nightly schedule download. Its TiplocV1 records are the "current TIPLOC" filter. */
-    private val SCHEDULE_CACHE = Config.SCHEDULE_CACHE
+    /** The current-TIPLOC filter written by CifScheduleParser (one TIPLOC per line, tab-separated). */
+    private val SCHEDULE_CACHE = Config.SCHEDULE_TIPLOCS_CACHE
     private val TIPLOC_CODE = Regex("\"tiploc_code\"\\s*:\\s*\"([^\"]*)\"")
 
     private val lock = Any()
@@ -111,9 +111,9 @@ object LocationData {
                 return
             }
             val t0 = System.currentTimeMillis()
-            val set = readScheduleTiplocs(SCHEDULE_CACHE)
+            val set = CifScheduleParser.loadTiplocs().keys.toSet()
             if (set.isEmpty()) {
-                log.warn("LocationData: no TiplocV1 records found in ${SCHEDULE_CACHE.name}, waiting for the schedule import")
+                log.warn("LocationData: no TIPLOC records found in ${SCHEDULE_CACHE.name}, waiting for the schedule import")
                 return
             }
             scheduleTiplocs = set
@@ -124,25 +124,6 @@ object LocationData {
         }
     }
 
-    /** TiplocV1 records come before the schedules in the schedule JSON, so stop at the first schedule. */
-    private fun readScheduleTiplocs(file: File): Set<String> {
-        val out = HashSet<String>(16_000)
-        GZIPInputStream(file.inputStream().buffered(1 shl 16), 1 shl 16).use { gz ->
-            BufferedReader(InputStreamReader(gz, Charsets.UTF_8), 1 shl 16).use { r ->
-                var line = r.readLine()
-                while (line != null) {
-                    val t = line.trimStart()
-                    if (t.startsWith("{\"TiplocV1\"")) {
-                        TIPLOC_CODE.find(t)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() }?.let { out.add(it) }
-                    } else if (t.startsWith("{\"JsonScheduleV1\"")) {
-                        break
-                    }
-                    line = r.readLine()
-                }
-            }
-        }
-        return out
-    }
 
     private fun loadPif(file: File) {
         val loc = LocHandler()

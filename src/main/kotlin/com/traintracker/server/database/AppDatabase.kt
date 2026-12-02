@@ -94,6 +94,7 @@ object AppDatabase {
 
     /** Hourly clean-up. The first group shares one failure path (an error stops the rest); the second does not. */
     fun pruneExpired() {
+        pruneExpiredSchedules()
         transaction { Movements.deleteWhere { Movements.eventTs less LocalDateTime.now().minusDays(Retention.MOVEMENT_DAYS) } }
         transaction { TrainLocations.deleteWhere { TrainLocations.updatedAt less LocalDateTime.now().minusHours(24L) } }
         transaction { AllocationLegs.deleteWhere { AllocationLegs.updatedAt less LocalDateTime.now().minusDays(Retention.ALLOCATION_DAYS) } }
@@ -102,7 +103,6 @@ object AppDatabase {
         listOf(
             "DELETE FROM darwin_platforms WHERE updated_at < datetime('now', '-24 hours')",
             "DELETE FROM train_activations WHERE updated_at < datetime('now', '-${Retention.TRAIN_ACTIVATION_DAYS} days')",
-            "DELETE FROM schedules WHERE stp_indicator = 'N' AND schedule_end_date < date('now', '-${Retention.EXPIRED_SCHEDULE_DAYS} days')",
             "DELETE FROM name_change_alerts WHERE dismissed_at IS NOT NULL AND dismissed_at < datetime('now', '-7 days')",
             "DELETE FROM feedback WHERE dismissed_at IS NOT NULL AND dismissed_at < datetime('now', '-${Retention.FEEDBACK_DISMISSED_DAYS} days')",
             // linx_movements / linx_activations duplicate movements / train_activations; they are only
@@ -117,6 +117,15 @@ object AppDatabase {
             } catch (e: Exception) {
                 log.debug("Prune failed ($sql): ${e.message}")
             }
+        }
+    }
+
+    /** Keep every timetable variant for the configured post-service history window. */
+    fun pruneExpiredSchedules() {
+        val cutoff = LocalDate.now(ZoneOffset.UTC).minusDays(Retention.EXPIRED_SCHEDULE_DAYS.toLong()).toString()
+        transaction {
+            exec("DELETE FROM schedules WHERE schedule_end_date < '$cutoff'")
+            exec("DELETE FROM schedule_history WHERE schedule_end_date < '$cutoff'")
         }
     }
 

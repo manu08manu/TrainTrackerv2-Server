@@ -14,6 +14,14 @@ import java.time.format.DateTimeFormatter
 import java.util.zip.GZIPInputStream
 import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import java.io.FileOutputStream
+import java.util.zip.GZIPOutputStream
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.json.JSONArray
 import org.json.JSONObject
 import org.slf4j.LoggerFactory
 
@@ -46,8 +54,16 @@ data class ScheduleStop(
 )
 
 /** Inserts stops into schedules; call inside a transaction. */
-fun insertStops(stops: List<ScheduleStop>, scheduleDate: (ScheduleStop) -> String) {
-    Schedules.batchInsert(stops, ignore = true) { s ->
+fun insertStops(
+    stops: List<ScheduleStop>,
+    isVstp: Boolean,
+    scheduleDate: (ScheduleStop) -> String,
+): Int {
+    if (stops.isEmpty()) return 0
+    val eligible = if (isVstp) stops else withoutVstpKeys(stops)
+    if (eligible.isEmpty()) return 0
+    Schedules.batchInsert(eligible, ignore = true) { s ->
+        this[Schedules.isVstp] = isVstp
         this[Schedules.uid] = s.uid
         this[Schedules.headcode] = s.headcode
         this[Schedules.tsc] = s.tsc
@@ -72,6 +88,17 @@ fun insertStops(stops: List<ScheduleStop>, scheduleDate: (ScheduleStop) -> Strin
         this[Schedules.stopSequence] = s.sequence
         this[Schedules.daysRun] = s.daysRun
     }
+    return eligible.size
+}
+
+/** A schedule key belongs to one source so a route cannot mix stops from both feeds. */
+private fun withoutVstpKeys(stops: List<ScheduleStop>): List<ScheduleStop> {
+    val protectedKeys = stops.map { it.uid }.distinct().chunked(500).flatMap { uids ->
+        Schedules.select(Schedules.uid, Schedules.stpIndicator, Schedules.scheduleStartDate)
+            .where { (Schedules.uid inList uids) and Schedules.vstpOrPossibleLegacyVstp() }
+            .map { Triple(it[Schedules.uid], it[Schedules.stpIndicator], it[Schedules.scheduleStartDate]) }
+    }.toHashSet()
+    return stops.filter { Triple(it.uid, it.stpIndicator, it.scheduleStartDate) !in protectedKeys }
 }
 
 object ScheduleParser {
@@ -126,7 +153,7 @@ object ScheduleParser {
      * Stops of a schedule valid today. Cancellations ('C') and deletes give no stops. A VSTP schedule must also
      * run on today's weekday and keeps the default days_run; a full-schedule entry stores its own days_run.
      */
-    private fun parseSchedule(sched: JSONObject, today: LocalDate, vstp: Boolean): List<ScheduleStop> {
+    internal fun parseSchedule(sched: JSONObject, today: LocalDate, vstp: Boolean): List<ScheduleStop> {
         val stpIndicator = sched.optString("CIF_stp_indicator", "").firstOrNull() ?: return emptyList()
         if (stpIndicator == 'C') return emptyList()
         if (sched.optString("transaction_type", "") == "Delete") return emptyList()
@@ -134,7 +161,12 @@ object ScheduleParser {
         val validToStr = sched.optString("schedule_end_date", "")
         val validFrom = parseDate(validFromStr) ?: return emptyList()
         val validTo = parseDate(validToStr) ?: return emptyList()
-        if (today.isBefore(validFrom) || today.isAfter(validTo)) return emptyList()
+        // VSTP: valid today only. Full schedules: anything not yet expired.
+        if (vstp) {
+            if (today.isBefore(validFrom) || today.isAfter(validTo)) return emptyList()
+        } else if (validTo.isBefore(today)) {
+            return emptyList()
+        }
         val daysRunRaw = sched.optString("schedule_days_runs", "")
         if (vstp && (daysRunRaw.length < 7 || daysRunRaw[today.dayOfWeek.value - 1] != '1')) return emptyList()
         val daysRun = if (vstp) "1111111" else daysRunRaw.ifEmpty { "1111111" }
@@ -197,93 +229,7 @@ object ScheduleParser {
         }
     }
 
-    private fun forEachLine(gzipFile: File, block: (String) -> Unit) {
-        GZIPInputStream(FileInputStream(gzipFile)).bufferedReader(Charsets.UTF_8).useLines { lines ->
-            lines.forEach { block(it.trim()) }
-        }
-    }
-
-    /**
-     * Loads the schedule file into schedules (valid today), associations and cancellation windows. A first pass
-     * collects the current TIPLOCs, which LocationData needs before CRS codes are looked up for the stops.
-     */
-    fun parseAndPersist(gzipFile: File): Int {
-        val tiplocs = HashSet<String>(16000)
-        val associationLines = mutableListOf<String>()
-        forEachLine(gzipFile) { line ->
-            if (line.startsWith("{\"TiplocV1\"")) {
-                try {
-                    JSONObject(line).optJSONObject("TiplocV1")?.optString("tiploc_code", "")?.trim()
-                        ?.takeIf { it.isNotEmpty() }?.let { tiplocs.add(it) }
-                } catch (e: Exception) {
-                }
-            } else if (line.startsWith("{\"JsonAssociationV1\"")) {
-                associationLines.add(line)
-            }
-        }
-        ScheduleCancellations.begin()
-        LocationData.onSchedule(tiplocs)
-
-        val today = LocalDate.now()
-        val buffer = mutableListOf<ScheduleStop>()
-        var total = 0
-        var scheduleCount = 0
-        var validCount = 0
-        fun flush() {
-            if (buffer.isEmpty()) return
-            transaction { insertStops(buffer) { today.toString() } }
-            total += buffer.size
-            buffer.clear()
-        }
-        forEachLine(gzipFile) { line ->
-            if (!line.startsWith("{\"JsonScheduleV1\"")) return@forEachLine
-            scheduleCount++
-            try {
-                val sched = JSONObject(line).optJSONObject("JsonScheduleV1") ?: return@forEachLine
-                if (sched.optString("CIF_stp_indicator", "") == "C") ScheduleCancellations.collect(sched)
-                val stops = parseSchedule(sched, today, vstp = false)
-                if (stops.isNotEmpty()) {
-                    buffer.addAll(stops)
-                    validCount++
-                    if (buffer.size >= 5000) flush()
-                }
-            } catch (e: Exception) {
-            }
-        }
-        flush()
-        ScheduleCancellations.persist()
-        log.info("Schedule JSON: $scheduleCount schedules, $validCount run today → $total stops")
-
-        val associations = associationLines.mapNotNull { line ->
-            try {
-                parseAssociation(JSONObject(line).optJSONObject("JsonAssociationV1") ?: return@mapNotNull null, today)
-            } catch (e: Exception) {
-                null
-            }
-        }
-        AppDatabase.replaceAssociations(associations)
-        log.info("Schedule associations: ${associations.size} parsed and stored")
-        return total
-    }
-
-    /** An association valid today, or null. */
-    private fun parseAssociation(assoc: JSONObject, today: LocalDate): AssociationRecord? {
-        val mainUid = assoc.optString("main_train_uid", "").trim()
-        val assocUid = assoc.optString("assoc_train_uid", "").trim()
-        val assocTiploc = assoc.optString("location", "").trim()
-        val assocType = assoc.optString("category", "").trim()
-        val stpInd = assoc.optString("CIF_stp_indicator", "").firstOrNull() ?: return null
-        val validFrom = parseDate(assoc.optString("assoc_start_date", "")) ?: return null
-        val validTo = parseDate(assoc.optString("assoc_end_date", "")) ?: return null
-        val daysRun = assoc.optString("assoc_days", "")
-        val dateInd = assoc.optString("date_indicator", "").firstOrNull()
-        if (today.isBefore(validFrom) || today.isAfter(validTo)) return null
-        if (daysRun.length >= 7 && daysRun[today.dayOfWeek.value - 1] != '1') return null
-        if (mainUid.isEmpty() || assocUid.isEmpty() || assocTiploc.isEmpty()) return null
-        return AssociationRecord(mainUid, assocUid, assocTiploc, assocType, stpInd, dateInd)
-    }
-
-    private fun parseDate(raw: String): LocalDate? = try {
+    internal fun parseDate(raw: String): LocalDate? = try {
         when {
             raw.isEmpty() -> null
             raw.contains('-') -> LocalDate.parse(raw.substringBefore('T'), DateTimeFormatter.ISO_LOCAL_DATE)
@@ -306,55 +252,261 @@ object ScheduleParser {
     }
 }
 
-/** Imports the daily RDM full schedule JSON into the schedules table. */
-object ScheduleImporter {
-    /** Returns true when the import could not run yet and the caller should retry soon. */
-    fun importIfNeeded(): Boolean {
-        val source = File(Config.scheduleSourcePath)
-        if (!source.exists()) {
-            log.warn("Schedule source missing: ${source.path} — skipping import")
-            return true
-        }
-        val sourceMtime = source.lastModified()
-        val ageMs = System.currentTimeMillis() - sourceMtime
-        if (ageMs < 5 * 60_000) {
-            log.info("Schedule source modified <5 min ago — waiting")
-            return true
-        }
-        if (ageMs > 36 * 3_600_000L) {
-            log.warn("Schedule source is ${ageMs / 3_600_000}h old — RDM feed may have stopped")
-        }
-        val lastImported = AppDatabase.getMeta("schedule_source_mtime")?.toLongOrNull() ?: 0L
-        if (sourceMtime == lastImported) {
-            log.info("Schedule source unchanged (mtime=$sourceMtime) — skipping import")
-            return false
-        }
-        log.info("Schedule import starting from ${source.path} (${source.length() / 1024 / 1024}MB)")
 
-        // Copy → verify → atomically replace the cache. If anything fails, SCHEDULE_CACHE
-        // still holds the previous full file, so the schedule table is never touched.
-        val tmp = File(Config.SCHEDULE_CACHE.path + ".tmp")
-        try {
-            source.copyTo(tmp, overwrite = true)
-            if (source.lastModified() != sourceMtime) {
-                tmp.delete()
-                log.warn("Schedule source changed during copy — retrying shortly")
-                return true
+private val cifLog = LoggerFactory.getLogger("CifScheduleParser")
+
+/** Imports one full CIF, then applies daily CIF transactions directly to the schedule tables. */
+internal object CifScheduleParser {
+    private data class ScheduleKey(val uid: String, val start: String, val stp: Char)
+    private data class ScheduleBlock(val basic: String, val locations: List<String>)
+
+    fun importFull(file: File): Int {
+        val tiplocs = HashMap<String, Pair<String, String>>(16_000)
+        val associations = mutableListOf<String>()
+        forEachCifLine(file) { line ->
+            when (line.take(2)) {
+                "TI" -> applyTiploc(tiplocs, line)
+                "AA" -> associations.add(line)
             }
-            GZIPInputStream(FileInputStream(tmp)).use { it.copyTo(java.io.OutputStream.nullOutputStream()) }
-            Files.move(tmp.toPath(), Config.SCHEDULE_CACHE.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        } catch (e: Exception) {
-            tmp.delete()
-            log.error("Schedule copy/verify failed (source=${source.path}): ${e.message}", e)
-            return true
+        }
+        if (tiplocs.isEmpty()) error("${file.name} contains no TI records")
+        saveTiplocs(tiplocs)
+        LocationData.onSchedule(tiplocs.keys.toSet())
+        writeAssociationSource(associations)
+
+        ScheduleCancellations.begin()
+        val today = LocalDate.now()
+        val stops = mutableListOf<ScheduleStop>()
+        var count = 0
+        forEachSchedule(file) { block ->
+            if (block.basic.length < 80 || block.basic[2] == 'D') return@forEachSchedule
+            val schedule = toJson(block) ?: return@forEachSchedule
+            if (block.basic[79] == 'C') ScheduleCancellations.collect(schedule)
+            else stops.addAll(ScheduleParser.parseSchedule(schedule, today, vstp = false))
+            if (stops.size >= 5_000) count += flushStops(stops, today)
+        }
+        count += flushStops(stops, today)
+        ScheduleCancellations.persist()
+        AppDatabase.replaceAssociations(associations.mapNotNull { parseAssociation(it, today) })
+        cifLog.info("Full CIF import: $count stops, ${associations.size} association records")
+        return count
+    }
+
+    fun applyUpdate(file: File): Int {
+        val tiplocs = loadTiplocs()
+        val associationUpdates = mutableListOf<String>()
+        forEachCifLine(file) { line ->
+            when (line.take(2)) {
+                "TI", "TA", "TD" -> applyTiploc(tiplocs, line)
+                "AA" -> associationUpdates.add(line)
+            }
+        }
+        saveTiplocs(tiplocs)
+        LocationData.onSchedule(tiplocs.keys.toSet())
+
+        val changes = LinkedHashMap<ScheduleKey, ScheduleBlock>()
+        forEachSchedule(file) { block -> scheduleKey(block.basic)?.let { changes[it] = block } }
+        transaction {
+            for (key in changes.keys) {
+                Schedules.deleteWhere {
+                    (Schedules.uid eq key.uid) and
+                        (Schedules.scheduleStartDate eq key.start) and
+                        (Schedules.stpIndicator eq key.stp) and Schedules.cifOwned()
+                }
+            }
         }
 
-        // VSTP ('N') schedules come from Kafka and survive the reload.
-        transaction { exec("DELETE FROM schedules WHERE stp_indicator != 'N'") }
-        val count = ScheduleParser.parseAndPersist(Config.SCHEDULE_CACHE)
-        AppDatabase.setMeta("schedule_source_mtime", sourceMtime.toString())
-        AppDatabase.setMeta("last_download_date", LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE))
-        log.info("Schedule import complete — $count stops inserted")
-        return false
+        val today = LocalDate.now()
+        val stops = mutableListOf<ScheduleStop>()
+        var count = 0
+        for ((key, block) in changes) {
+            val basic = block.basic
+            if (key.stp == 'C') {
+                val delete = basic[2] == 'D'
+                ScheduleCancellations.applyCifUpdate(
+                    key.uid, key.start,
+                    if (delete) null else ScheduleParser.parseDate(field(basic, 15, 21))?.toString(),
+                    if (delete) null else field(basic, 21, 28),
+                    basic[2]
+                )
+            } else if (basic[2] != 'D') {
+                toJson(block)?.let { stops.addAll(ScheduleParser.parseSchedule(it, today, vstp = false)) }
+            }
+            if (stops.size >= 5_000) count += flushStops(stops, today)
+        }
+        count += flushStops(stops, today)
+        updateAssociationSource(associationUpdates, today)
+        cifLog.info("${file.name}: ${changes.size} schedule changes, $count stops applied")
+        return count
+    }
+
+    fun loadTiplocs(): MutableMap<String, Pair<String, String>> {
+        val out = HashMap<String, Pair<String, String>>(16_000)
+        val file = Config.SCHEDULE_TIPLOCS_CACHE
+        if (file.isFile) file.forEachLine { l -> l.split('\t').takeIf { it.size == 3 }?.let { out[it[0]] = it[1] to it[2] } }
+        return out
+    }
+
+    private fun saveTiplocs(tiplocs: Map<String, Pair<String, String>>) {
+        val target = Config.SCHEDULE_TIPLOCS_CACHE
+        val tmp = File(target.path + ".tmp")
+        tmp.writeText(tiplocs.toSortedMap().entries.joinToString("") { "${it.key}\t${it.value.first}\t${it.value.second}\n" })
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    /** One TI/TA/TD line. A TA may rename the TIPLOC (new code at cols 72-79). */
+    private fun applyTiploc(directory: MutableMap<String, Pair<String, String>>, line: String) {
+        val code = tiploc(line) ?: return
+        val detail = field(line, 18, 44) to field(line, 53, 56)
+        when (line.take(2)) {
+            "TD" -> directory.remove(code)
+            "TI" -> directory[code] = detail
+            "TA" -> {
+                val renamed = field(line, 72, 79)
+                if (renamed.isNotEmpty() && renamed != code) directory.remove(code)
+                directory[renamed.ifEmpty { code }] = detail
+            }
+        }
+    }
+
+    private fun flushStops(stops: MutableList<ScheduleStop>, today: LocalDate): Int {
+        if (stops.isEmpty()) return 0
+        val count = transaction { insertStops(stops, isVstp = false) { today.toString() } }
+        stops.clear()
+        return count
+    }
+
+    private fun toJson(block: ScheduleBlock): JSONObject? {
+        val bs = block.basic
+        if (bs.length < 80) return null
+        val start = ScheduleParser.parseDate(field(bs, 9, 15)) ?: return null
+        val end = ScheduleParser.parseDate(field(bs, 15, 21)) ?: return null
+        val locations = JSONArray()
+        for (line in block.locations) {
+            if (line.length < 10) continue
+            val type = line.take(2)
+            if (type !in setOf("LO", "LI", "LT")) continue
+            val loc = JSONObject()
+                .put("location_type", type)
+                .put("tiploc_code", field(line, 2, 9))
+            when (type) {
+                "LO" -> {
+                    time(loc, "departure", field(line, 10, 15))
+                    time(loc, "public_departure", field(line, 15, 19), public = true)
+                    optional(loc, "platform", field(line, 19, 22))
+                }
+                "LI" -> {
+                    time(loc, "arrival", field(line, 10, 15))
+                    time(loc, "departure", field(line, 15, 20))
+                    time(loc, "pass", field(line, 20, 25))
+                    time(loc, "public_arrival", field(line, 25, 29), public = true)
+                    time(loc, "public_departure", field(line, 29, 33), public = true)
+                    optional(loc, "platform", field(line, 33, 36))
+                }
+                "LT" -> {
+                    time(loc, "arrival", field(line, 10, 15))
+                    time(loc, "public_arrival", field(line, 15, 19), public = true)
+                    optional(loc, "platform", field(line, 19, 22))
+                }
+            }
+            locations.put(loc)
+        }
+        if (locations.length() == 0 && bs[79] != 'C') return null
+        val segment = JSONObject()
+            .put("signalling_id", field(bs, 32, 36))
+            .put("CIF_train_service_code", field(bs, 41, 49))
+            .put("schedule_location", locations)
+        return JSONObject()
+            .put("transaction_type", if (bs[2] == 'D') "Delete" else "Create")
+            .put("CIF_train_uid", field(bs, 3, 9))
+            .put("CIF_stp_indicator", bs[79].toString())
+            .put("schedule_start_date", start.toString())
+            .put("schedule_end_date", end.toString())
+            .put("schedule_days_runs", field(bs, 21, 28))
+            .put("schedule_segment", segment)
+    }
+
+    private fun time(json: JSONObject, key: String, value: String, public: Boolean = false) {
+        if (value.isNotEmpty() && (!public || value != "0000")) json.put(key, value)
+    }
+
+    private fun optional(json: JSONObject, key: String, value: String) {
+        if (value.isNotEmpty()) json.put(key, value)
+    }
+
+    private fun forEachSchedule(file: File, consume: (ScheduleBlock) -> Unit) {
+        var basic: String? = null
+        var locations = mutableListOf<String>()
+        fun flush() {
+            basic?.let { consume(ScheduleBlock(it, locations)) }
+            basic = null
+            locations = mutableListOf()
+        }
+        forEachCifLine(file) { line ->
+            when (line.take(2)) {
+                "BS" -> { flush(); basic = line }
+                "AA", "TI", "TA", "TD", "HD", "ZZ" -> flush()
+                else -> if (basic != null) locations.add(line)
+            }
+        }
+        flush()
+    }
+
+    private fun forEachCifLine(file: File, consume: (String) -> Unit) {
+        GZIPInputStream(FileInputStream(file)).bufferedReader(Charsets.UTF_8).useLines { lines -> lines.forEach(consume) }
+    }
+
+    private fun field(line: String, start: Int, end: Int): String =
+        line.substring(start.coerceAtMost(line.length), end.coerceAtMost(line.length)).trim()
+
+    private fun tiploc(line: String): String? = if (line.length < 9) null else field(line, 2, 9).ifEmpty { null }
+
+    private fun scheduleKey(bs: String): ScheduleKey? {
+        if (bs.length < 80) return null
+        val uid = field(bs, 3, 9)
+        val start = ScheduleParser.parseDate(field(bs, 9, 15))?.toString() ?: return null
+        return ScheduleKey(uid, start, bs[79])
+    }
+
+    private fun associationKey(line: String): String? = if (line.length < 80) null else listOf(
+        field(line, 3, 9), field(line, 9, 15), field(line, 15, 21), field(line, 37, 44),
+        line[44].toString(), line[45].toString(), line[46].toString(), line[79].toString()
+    ).joinToString("|")
+
+    private fun parseAssociation(line: String, today: LocalDate): AssociationRecord? {
+        if (line.length < 80 || line[2] == 'D') return null
+        val start = ScheduleParser.parseDate(field(line, 15, 21)) ?: return null
+        val end = ScheduleParser.parseDate(field(line, 21, 27)) ?: return null
+        val days = field(line, 27, 34)
+        if (today.isBefore(start) || today.isAfter(end) || days.length != 7 || days[today.dayOfWeek.value - 1] != '1') return null
+        val main = field(line, 3, 9)
+        val assoc = field(line, 9, 15)
+        val location = field(line, 37, 44)
+        if (main.isEmpty() || assoc.isEmpty() || location.isEmpty()) return null
+        return AssociationRecord(main, assoc, location, field(line, 34, 36), line[79], line[36].takeIf { it != ' ' })
+    }
+
+    private fun readAssociationSource(): List<String> {
+        val file = Config.SCHEDULE_ASSOCIATIONS_CACHE
+        if (!file.isFile) error("CIF association cache missing; reimport the full CIF")
+        return GZIPInputStream(FileInputStream(file)).bufferedReader(Charsets.UTF_8).use { it.readLines() }
+    }
+
+    private fun writeAssociationSource(lines: Iterable<String>) {
+        val target = Config.SCHEDULE_ASSOCIATIONS_CACHE
+        val tmp = File(target.path + ".tmp")
+        GZIPOutputStream(FileOutputStream(tmp)).bufferedWriter(Charsets.UTF_8).use { out -> lines.forEach { out.append(it).append('\n') } }
+        Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+
+    private fun updateAssociationSource(updates: List<String>, today: LocalDate) {
+        val records = LinkedHashMap<String, String>()
+        readAssociationSource().forEach { line -> associationKey(line)?.let { records[it] = line } }
+        updates.forEach { line ->
+            val key = associationKey(line) ?: return@forEach
+            if (line[2] == 'D') records.remove(key) else records[key] = line
+        }
+        writeAssociationSource(records.values)
+        AppDatabase.replaceAssociations(records.values.mapNotNull { parseAssociation(it, today) })
     }
 }

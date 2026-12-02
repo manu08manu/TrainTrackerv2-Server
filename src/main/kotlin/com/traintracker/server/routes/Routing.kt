@@ -86,7 +86,8 @@ private fun Route.statusRoutes() {
             val minDate = Movements.select(minEventTs).singleOrNull()?.get(minEventTs)?.toLocalDate()?.toString()
             val maxScheduleEnd = Schedules.scheduleEndDate.max()
             val maxDate = Schedules.select(maxScheduleEnd).where { Schedules.stpIndicator eq 'P' }.singleOrNull()?.get(maxScheduleEnd)
-            BoardDateRangeResponse(minDate ?: "2026-01-01", maxDate ?: "2026-12-31")
+            val todayStr = java.time.LocalDate.now().toString()
+            BoardDateRangeResponse(minDate ?: maxDate ?: todayStr, maxDate ?: minDate ?: todayStr)
         }
         call.respond(range)
     }
@@ -226,7 +227,7 @@ private fun Route.boardRoutes() {
                 if (to != null) s.copy(headcode = to) else s
             }
         }
-        call.respondSearch(headcode, "HEADCODE", services, date, "No schedule found for headcode $headcode")
+        call.respondSearch(headcode, "HEADCODE", services.sortedBy { it.scheduledTime }, date, "No schedule found for headcode $headcode")
     }
     get("/unit/{unit}") {
         val unit = call.pathParam("unit").uppercase()

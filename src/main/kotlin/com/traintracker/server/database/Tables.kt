@@ -1,11 +1,16 @@
 package com.traintracker.server.database
 
 import org.jetbrains.exposed.v1.core.Table
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.javatime.datetime
 
 // Tables managed through Exposed. Tables only used with raw SQL are created in Schema.kt.
 
-object Schedules : Table("schedules") {
+open class ScheduleRows(name: String, withIndexes: Boolean = false) : Table(name) {
     val uid = varchar("uid", 6)
     val headcode = varchar("headcode", 4)
     val tsc = varchar("tsc", 8).default("")
@@ -31,13 +36,37 @@ object Schedules : Table("schedules") {
     val daysRun = varchar("days_run", 7).default("1111111")
     val stopSequence = integer("stop_sequence").default(0)
 
-    override val primaryKey = PrimaryKey(uid, tiploc, stopType, scheduleStartDate, name = "pk_schedules")
+    override val primaryKey = PrimaryKey(uid, stpIndicator, scheduleStartDate, stopSequence, name = "pk_schedules")
 
     init {
-        index("idx_sched_uid_stp", false, uid, stpIndicator)
-        index("idx_sched_crs_time", false, crs, scheduledTime)
-        index("idx_sched_headcode", false, headcode, stopType)
+        if (withIndexes) {
+            index("idx_sched_uid_stp", false, uid, stpIndicator)
+            index("idx_sched_crs_time", false, crs, scheduledTime)
+            index("idx_sched_headcode", false, headcode, stopType)
+        }
     }
+}
+
+object Schedules : ScheduleRows("schedules", withIndexes = true) {
+    // Null marks rows written before the source was recorded.
+    val isVstp = bool("is_vstp").nullable()
+
+    fun cifOwned() =
+        (isVstp eq false) or (
+            isVstp.isNull() and
+                ((scheduleDate neq scheduleStartDate) or (daysRun neq "1111111"))
+        )
+
+    fun vstpOrPossibleLegacyVstp() =
+        (isVstp eq true) or (
+            isVstp.isNull() and
+                (scheduleDate eq scheduleStartDate) and (daysRun eq "1111111")
+        )
+}
+
+/** Read-only union of current schedules and retained CIF versions. */
+object ScheduleVersions : ScheduleRows("schedule_versions") {
+    val isHistory = bool("is_history")
 }
 
 object Movements : Table("movements") {

@@ -15,9 +15,12 @@ object Config {
     /** The nightly full schedule, copied from the RDM file. */
     val SCHEDULE_CACHE: File = File(DATA_DIR, "schedule_cache.gz")
 
-    /** Local RDM feed - the daily full schedule JSON gzip. Override with SCHEDULE_SOURCE_PATH if needed. */
+    val SCHEDULE_ASSOCIATIONS_CACHE: File = File(DATA_DIR, "schedule_associations.gz")
+    val SCHEDULE_TIPLOCS_CACHE: File = File(DATA_DIR, "schedule_tiplocs.txt")
+
+    /** Local RDM full CIF feed. */
     val scheduleSourcePath: String =
-        System.getenv("SCHEDULE_SOURCE_PATH") ?: "/srv/rdm/in/CIF_ALL_FULL_DAILY_toc-full.json.gz"
+        System.getenv("SCHEDULE_SOURCE_PATH") ?: "/srv/rdm/in/CIF_ALL_FULL_DAILY_toc-full.CIF.gz"
 
     val port: Int = System.getenv("PORT")?.toIntOrNull() ?: 8080
 
