@@ -200,12 +200,15 @@ internal object LinxMovementWriter {
     }
 
     /** Copies a TD platform onto the matching movement row. Call inside a transaction. */
-    fun platform(trainId: String, stanox: String?, eventType: String, platform: String) {
+    fun platform(
+        trainId: String, stanox: String?, eventType: String, serviceDate: String,
+        bookedTimestamp: String, platform: String,
+    ) {
         if (stanox == null) return
         val type = if (eventType == "DEPARTURE") "DEPARTURE" else "ARRIVAL"
         Movements.update({
             (Movements.trainId eq trainId) and (Movements.stanox eq stanox) and (Movements.eventType eq type) and
-            (Movements.serviceDate eq movementServiceDate(trainId, java.time.LocalDateTime.now()).toString())
+            (Movements.serviceDate eq serviceDate) and (Movements.visitKey eq bookedTimestamp)
         }) { it[Movements.platform] = platform }
     }
 }

@@ -91,8 +91,47 @@ object Schema {
         "CREATE INDEX IF NOT EXISTS idx_alloc_days_date ON allocation_days (service_date)",
     )
 
+    private fun JdbcTransaction.migrateMovementVisits() {
+        var needsMigration = false
+        query(
+            "SELECT 1 FROM pragma_table_info('movements') WHERE name = 'train_id' " +
+                "AND NOT EXISTS (SELECT 1 FROM pragma_table_info('movements') WHERE name = 'visit_key')",
+            emptyList()
+        ) { rs -> needsMigration = rs.next() }
+        if (!needsMigration) return
+
+        log.info("Migrating movements to preserve repeated visits")
+        exec("""
+            CREATE TABLE movements_by_visit (
+                headcode VARCHAR(4) NOT NULL, train_id VARCHAR(10) NOT NULL,
+                uid VARCHAR(6) DEFAULT '' NOT NULL, stanox VARCHAR(6) NOT NULL,
+                crs VARCHAR(3), event_type VARCHAR(15) NOT NULL,
+                scheduled_time VARCHAR(5), actual_time VARCHAR(5), platform VARCHAR(3),
+                is_cancelled BOOLEAN NOT NULL, cancel_reason VARCHAR(4), event_ts TEXT NOT NULL,
+                service_date VARCHAR(10) NOT NULL, visit_key TEXT DEFAULT '' NOT NULL,
+                CONSTRAINT pk_trust_movements PRIMARY KEY (train_id, service_date, stanox, event_type, visit_key)
+            )
+        """.trimIndent())
+        exec("""
+            INSERT INTO movements_by_visit (
+                headcode, train_id, uid, stanox, crs, event_type, scheduled_time, actual_time,
+                platform, is_cancelled, cancel_reason, event_ts, service_date, visit_key
+            )
+            SELECT headcode, train_id, uid, stanox, crs, event_type, scheduled_time, actual_time,
+                   platform, is_cancelled, cancel_reason, event_ts, service_date, COALESCE(scheduled_time, '')
+            FROM movements
+        """.trimIndent())
+        exec("DROP TABLE movements")
+        exec("ALTER TABLE movements_by_visit RENAME TO movements")
+        exec("CREATE INDEX idx_mov_hc ON movements(headcode)")
+        exec("CREATE INDEX idx_mov_ts ON movements(event_ts)")
+        exec("CREATE INDEX idx_mov_crs_time ON movements(crs, scheduled_time)")
+        exec("CREATE INDEX idx_mov_uid ON movements(uid, event_ts)")
+    }
+
     fun create() {
         transaction {
+            migrateMovementVisits()
             MigrationUtils.statementsRequiredForDatabaseMigration(*exposedTables).forEach { sql ->
                 if (sql.uppercase().contains("DROP ")) {
                     log.warn("Schema drop skipped: $sql")

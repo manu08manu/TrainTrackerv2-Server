@@ -6,6 +6,8 @@ import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.abs
@@ -16,16 +18,39 @@ private val log = LoggerFactory.getLogger("TdOverlay")
 class TdOverlay private constructor(private val byKey: Map<String, List<Long>>) {
     class Result(val minute: String, val seconds: String)
 
-    /** The TD time closest to when the event was recorded (within 15 minutes), or null. */
-    fun resolve(stanox: String, eventType: String, eventTs: String?): Result? {
-        if (byKey.isEmpty() || eventTs.isNullOrEmpty()) return null
-        val list = byKey["$stanox|$eventType"] ?: return null
-        val written = try {
-            LocalDateTime.parse(eventTs.replace(' ', 'T')).atZone(LONDON).toEpochSecond()
-        } catch (e: Exception) {
-            return null
+    /** Refine the movement's actual minute using a TD event at the same location. */
+    fun resolve(
+        stanox: String,
+        eventType: String,
+        actualTime: String,
+        bookedTimestamp: String?,
+        eventTs: String?,
+    ): Result? {
+        val events = byKey["$stanox|$eventType"] ?: return null
+        val received = eventTs?.let {
+            runCatching { LocalDateTime.parse(it.replace(' ', 'T')).atZone(LONDON) }.getOrNull()
         }
-        val best = list.filter { abs(it - written) <= MATCH_WINDOW_S }.minByOrNull { abs(it - written) } ?: return null
+        val clock = runCatching { LocalTime.parse(actualTime) }.getOrNull()
+        val anchor: Long
+        val window: Long
+        if (clock != null) {
+            val booked = bookedTimestamp?.let {
+                runCatching { OffsetDateTime.parse(it).atZoneSameInstant(LONDON) }.getOrNull()
+            }
+            val reference = booked ?: received ?: return null
+            val referenceSeconds = reference.toEpochSecond()
+            // Resolve overnight calls and the repeated hour when the clocks go back.
+            anchor = (-1L..1L).flatMap { offset ->
+                val local = reference.toLocalDate().plusDays(offset).atTime(clock)
+                LONDON.rules.getValidOffsets(local).map { local.toEpochSecond(it) }
+            }.minByOrNull { abs(it - referenceSeconds) } ?: return null
+            window = ACTUAL_MATCH_WINDOW_S
+        } else {
+            anchor = received?.toEpochSecond() ?: return null
+            window = MATCH_WINDOW_S
+        }
+        val best = events.minByOrNull { abs(it - anchor) }
+            ?.takeIf { abs(it - anchor) <= window } ?: return null
         return Result(
             Instant.ofEpochSecond(best).atZone(LONDON).format(HM),
             Instant.ofEpochSecond(best).atZone(LONDON).format(HMS)
@@ -37,6 +62,7 @@ class TdOverlay private constructor(private val byKey: Map<String, List<Long>>) 
         private val HM: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
         private val HMS: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
         private const val MATCH_WINDOW_S: Long = 900L
+        private const val ACTUAL_MATCH_WINDOW_S: Long = 180L
         val EMPTY = TdOverlay(emptyMap())
 
         fun load(headcode: String, svcDate: String): TdOverlay {

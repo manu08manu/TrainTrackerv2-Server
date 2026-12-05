@@ -43,6 +43,8 @@ data class MovementBatch(
     val cancelReason: String? = null,
     val uid: String = "",
     val platform: String? = null,
+    val bookedTimestamp: String? = null,
+    val serviceDate: String? = null,
 )
 
 data class AssociationRecord(
@@ -135,20 +137,43 @@ object AppDatabase {
         if (movements.isEmpty()) return
         transaction {
             val now = LocalDateTime.now()
-            Movements.batchReplace(movements) { m ->
-                this[Movements.headcode] = m.headcode
-                this[Movements.trainId] = m.trainId
-                this[Movements.uid] = m.uid
-                this[Movements.stanox] = m.stanox
-                this[Movements.crs] = m.crs
-                this[Movements.eventType] = m.eventType
-                this[Movements.scheduledTime] = m.scheduledTime
-                this[Movements.actualTime] = m.actualTime
-                this[Movements.platform] = m.platform
-                this[Movements.isCancelled] = m.isCancelled
-                this[Movements.cancelReason] = m.cancelReason
-                this[Movements.eventTs] = now
-                this[Movements.serviceDate] = movementServiceDate(m.trainId, now).toString()
+            val eventTs = now.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS"))
+            val jdbc = (connection as JdbcConnectionImpl).connection
+            jdbc.prepareStatement("""
+                INSERT INTO movements (
+                    headcode, train_id, uid, stanox, crs, event_type, scheduled_time, actual_time,
+                    platform, is_cancelled, cancel_reason, event_ts, service_date, visit_key
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (train_id, service_date, stanox, event_type, visit_key) DO UPDATE SET
+                    headcode = excluded.headcode, uid = excluded.uid, crs = excluded.crs,
+                    scheduled_time = excluded.scheduled_time, actual_time = excluded.actual_time,
+                    platform = COALESCE(excluded.platform, movements.platform),
+                    is_cancelled = excluded.is_cancelled, cancel_reason = excluded.cancel_reason,
+                    event_ts = excluded.event_ts
+            """.trimIndent()).use { statement ->
+                for (movement in movements) {
+                    val date = movement.serviceDate?.takeIf { it.isNotBlank() }
+                        ?: movementServiceDate(movement.trainId, now).toString()
+                    val minute = movement.scheduledTime.orEmpty()
+                    val visit = movement.bookedTimestamp?.takeIf { it.isNotBlank() } ?: minute
+                    if (visit != minute) {
+                        // Promote a matching pre-migration row before upserting the full visit key.
+                        execUpdate(
+                            "UPDATE OR IGNORE movements SET visit_key = ? WHERE train_id = ? " +
+                                "AND service_date = ? AND stanox = ? AND event_type = ? AND visit_key = ?",
+                            listOf(visit, movement.trainId, date, movement.stanox, movement.eventType, minute)
+                        )
+                    }
+                    val values = listOf(
+                        movement.headcode, movement.trainId, movement.uid, movement.stanox,
+                        movement.crs, movement.eventType, movement.scheduledTime, movement.actualTime,
+                        movement.platform, if (movement.isCancelled) "1" else "0", movement.cancelReason,
+                        eventTs, date, visit
+                    )
+                    values.forEachIndexed { index, value -> statement.setString(index + 1, value) }
+                    statement.addBatch()
+                }
+                statement.executeBatch()
             }
         }
     }

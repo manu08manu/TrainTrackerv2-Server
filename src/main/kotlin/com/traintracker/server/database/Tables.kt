@@ -85,7 +85,9 @@ object Movements : Table("movements") {
 
     val serviceDate = varchar("service_date", 10)
 
-    override val primaryKey = PrimaryKey(trainId, serviceDate, stanox, eventType, name = "pk_trust_movements")
+    val visitKey = text("visit_key").default("")
+
+    override val primaryKey = PrimaryKey(trainId, serviceDate, stanox, eventType, visitKey, name = "pk_trust_movements")
 
     init {
         index("idx_mov_hc", false, headcode)

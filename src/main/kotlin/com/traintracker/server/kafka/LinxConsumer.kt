@@ -195,12 +195,12 @@ object LinxConsumer {
         val now = System.currentTimeMillis()
         try {
             transaction {
-                class Row(val key: List<String>, val headcode: String, val stanox: String?, val eventType: String, val actualS: Long?) {
+                class Row(val key: List<String>, val headcode: String, val stanox: String?, val eventType: String, val actualS: Long?, val serviceDate: String) {
                     val tdType get() = if (eventType == "DEPARTURE") "D" else "A"
                 }
                 val rows = ArrayList<Row>()
                 query(
-                    "SELECT train_id, tiploc, loc_status, booked_ts, headcode, stanox, event_type, actual_ts FROM linx_movements WHERE platform_source IS NULL AND received_ms BETWEEN ? AND ?",
+                    "SELECT train_id, tiploc, loc_status, booked_ts, headcode, stanox, event_type, actual_ts, start_date FROM linx_movements WHERE platform_source IS NULL AND received_ms BETWEEN ? AND ?",
                     listOf((now - 15 * 60_000L).toString(), (now - 2 * 60_000L).toString())
                 ) { rs ->
                     while (rs.next()) {
@@ -208,6 +208,7 @@ object LinxConsumer {
                             listOf(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4)),
                             rs.getString(5), rs.getString(6), rs.getString(7),
                             LinxClock.epochSeconds(rs.getString(8), labelsUkTime),
+                            rs.getString(9),
                         )
                     }
                 }
@@ -228,7 +229,11 @@ object LinxConsumer {
                         "UPDATE linx_movements SET platform = ?, platform_source = ? WHERE train_id = ? AND tiploc = ? AND loc_status = ? AND booked_ts = ?",
                         listOf(best?.second, if (best != null) "TD" else "none") + r.key
                     )
-                    best?.let { LinxMovementWriter.platform(r.key[0], r.stanox, r.eventType, it.second) }
+                    best?.let {
+                        LinxMovementWriter.platform(
+                            r.key[0], r.stanox, r.eventType, r.serviceDate, r.key[3], it.second
+                        )
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -243,7 +248,9 @@ object LinxConsumer {
             for (p in batch) when (p) {
                 is LinxMovement -> LinxMovementWriter.movement(
                     p.trainId, p.uid, p.headcode, p.stanox, p.crs, p.eventType, ukTime(p.bookedTs), ukTime(p.actualTs), p.delay
-                )?.let(rows::add)
+                )?.let { movement ->
+                    rows += movement.copy(bookedTimestamp = p.bookedTs, serviceDate = p.startDate)
+                }
                 is LinxActivation -> {
                     LinxMovementWriter.activation(p.trainId, p.uid, p.originStanox)
                     if (p.originChanged && p.originTiploc != null) LinxMovementWriter.changeOfOrigin(

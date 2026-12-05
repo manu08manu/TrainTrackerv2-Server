@@ -61,7 +61,7 @@ private class MovementTimes {
     /** Every reported movement, newest first, for calls whose times do not match exactly. */
     val reports = mutableListOf<Report>()
 
-    class Report(val crs: String, val scheduled: String, val actual: String, val actualSec: String, val eventType: String, val cancelled: Boolean, val reason: String?)
+    class Report(val crs: String, val scheduled: String, val actual: String, val actualSec: String, val eventType: String, val cancelled: Boolean, val reason: String?, val platform: String?)
 
     /**
      * The report at [crs] whose scheduled time is nearest [time], within 10 minutes, preferring [eventType].
@@ -258,12 +258,11 @@ private fun JdbcTransaction.serviceRoute(
 ): ServiceRoute {
 
     val headcode = rows.firstOrNull()?.get(ScheduleVersions.headcode) ?: ""
-    val tdOverlay = TdOverlay.load(headcode, svcDate)
     val timetableCancelled = ScheduleCancellations.isCancelled(uid, svcDate)
     val firstRow = rows.firstOrNull()
     val tocCode = firstRow?.let { CorpusLookup.operatorForTsc(it[ScheduleVersions.tsc]) } ?: ""
     firstRow?.let { CorpusLookup.recordMissingTscIfNoOverride(it[ScheduleVersions.tsc], headcode, uid) }
-    val moves = if (headcode.any { it.isLetterOrDigit() }) movementTimes(uid, svcDate, tdOverlay) else MovementTimes()
+    val moves = if (headcode.any { it.isLetterOrDigit() }) movementTimes(uid, svcDate, headcode) else MovementTimes()
 
     val (changes, movedOrigin, movedOriginReason, cutShort) = locationChanges(uid, svcDate)
     val tiplocs = rows.map { it[ScheduleVersions.tiploc] }.toSet() + changes.values + listOfNotNull(cutShort?.to)
@@ -271,8 +270,6 @@ private fun JdbcTransaction.serviceRoute(
     CorpusLookup.recordMissingFromNames(tiplocs, headcode, uid)
 
     val darwinDb = AppDatabase.darwinPlatforms(uid, tiplocs, svcDate)
-    val movementPlatforms = AppDatabase.movementPlatforms(listOf(uid), svcDate)
-    val ttCancelled = timetableCancelled && moves.arrivals.isEmpty() && moves.departures.isEmpty()
     fun callTiploc(row: ResultRow): String {
         val booked = row[ScheduleVersions.tiploc]
         return changes[booked] ?: booked
@@ -285,6 +282,17 @@ private fun JdbcTransaction.serviceRoute(
         } ?: CorpusLookup.crsFromTiploc(tiploc)
     }
 
+    fun callTimes(row: ResultRow): Set<String> = listOfNotNull(
+        row[ScheduleVersions.scheduledTime],
+        row[ScheduleVersions.scheduledArrival],
+        row[ScheduleVersions.scheduledDeparture],
+        row.getOrNull(ScheduleVersions.wttArrival),
+        row.getOrNull(ScheduleVersions.wttDeparture),
+    ).filter { it.isNotEmpty() }.map { it.take(5) }.toSet()
+
+    val visitsByCrs = rows.groupBy(::callCrs)
+    val visitsByTiploc = rows.groupingBy(::callTiploc).eachCount()
+    val ttCancelled = timetableCancelled && moves.arrivals.isEmpty() && moves.departures.isEmpty()
     val cps = rows.map { row ->
         val booked = row[ScheduleVersions.tiploc]
         val tiploc = changes[booked] ?: booked
@@ -306,7 +314,20 @@ private fun JdbcTransaction.serviceRoute(
         }
         val nearArr = near?.takeIf { it.eventType == "ARRIVAL" }
         val nearDep = near?.takeIf { it.eventType == "DEPARTURE" }
-        val (platform, confirmed) = resolvePlatform(uid, tiploc, crs, bookedPlatform, darwinDb[tiploc], movementPlatforms)
+        val stationVisits = if (crs == null) emptyList() else visitsByCrs[crs].orEmpty()
+        val bookedTimes = callTimes(row)
+        val reportedPlatform = moves.reports.firstNotNullOfOrNull { report ->
+            val minute = report.scheduled.take(5)
+            report.platform?.takeIf {
+                it.isNotBlank() && !report.cancelled && report.crs == crs &&
+                    minute in bookedTimes && stationVisits.count { minute in callTimes(it) } == 1
+            }
+        }
+        val (platform, confirmed) = when {
+            reportedPlatform != null -> reportedPlatform to true
+            stationVisits.size > 1 || visitsByTiploc.getValue(tiploc) > 1 -> bookedPlatform to false
+            else -> resolvePlatform(uid, tiploc, crs, bookedPlatform, darwinDb[tiploc], emptyMap())
+        }
         CallingPointResponse(
             tiploc,
             crs,
@@ -478,15 +499,16 @@ private fun endShort(cps: List<CallingPointResponse>, cut: CutShort, names: Map<
 }
 
 /** Movements for the service day, with TD times (to the second) where they match. */
-private fun JdbcTransaction.movementTimes(uid: String, svcDate: String, tdOverlay: TdOverlay): MovementTimes {
+private fun JdbcTransaction.movementTimes(uid: String, svcDate: String, scheduledHeadcode: String): MovementTimes {
     val times = MovementTimes()
+    val tdByHeadcode = mutableMapOf<String, TdOverlay>()
     // When a train ID has only cancellations, use that train ID's events alone.
     val cancelledOnlyTrainId = queryFirst(
         "SELECT train_id FROM movements WHERE uid=? AND ${serviceDaySql("event_ts")} GROUP BY train_id HAVING $CANCELLED_ONLY_SQL LIMIT 1",
         listOf(uid) + serviceDayArgs(svcDate)
     ) { it.getString(1) }
     query(
-        "SELECT crs, stanox, scheduled_time, actual_time, event_type, is_cancelled, cancel_reason, event_ts FROM movements WHERE uid=? ${if (cancelledOnlyTrainId != null) "AND train_id=?" else ""} AND ${serviceDaySql("event_ts")} ORDER BY event_ts DESC",
+        "SELECT crs, stanox, scheduled_time, actual_time, event_type, is_cancelled, cancel_reason, event_ts, platform, headcode, visit_key FROM movements WHERE uid=? ${if (cancelledOnlyTrainId != null) "AND train_id=?" else ""} AND ${serviceDaySql("event_ts")} ORDER BY event_ts DESC",
         listOfNotNull(uid, cancelledOnlyTrainId) + serviceDayArgs(svcDate)
     ) { rs ->
         while (rs.next()) {
@@ -494,11 +516,23 @@ private fun JdbcTransaction.movementTimes(uid: String, svcDate: String, tdOverla
             val isCancelled = rs.getBoolean("is_cancelled")
             val cancelReason = ReasonCodes.resolve(rs.getString("cancel_reason"))
             val eventType = rs.getString("event_type") ?: ""
-            val td = tdOverlay.resolve(rs.getString("stanox") ?: "", eventType, rs.getString("event_ts"))
-            val actual = td?.minute ?: rs.getString("actual_time") ?: ""
+            val reportedActual = rs.getString("actual_time").orEmpty()
+            val reportHeadcode = rs.getString("headcode")?.takeIf { it.isNotBlank() } ?: scheduledHeadcode
+            val td = if (
+                !isCancelled && (eventType == "ARRIVAL" || eventType == "DEPARTURE")
+            ) {
+                tdByHeadcode.getOrPut(reportHeadcode) { TdOverlay.load(reportHeadcode, svcDate) }
+                    .resolve(
+                        rs.getString("stanox").orEmpty(), eventType, reportedActual,
+                        rs.getString("visit_key"), rs.getString("event_ts")
+                    )
+            } else {
+                null
+            }
+            val actual = td?.minute ?: reportedActual
             val actualSec = td?.seconds ?: ""
             val crs = (rs.getString("crs")?.takeIf { it.isNotEmpty() } ?: CorpusLookup.crsFromStanox(rs.getString("stanox") ?: ""))
-            if (crs != null) times.reports += MovementTimes.Report(crs, scht, actual, actualSec, eventType, isCancelled, cancelReason)
+            if (crs != null) times.reports += MovementTimes.Report(crs, scht, actual, actualSec, eventType, isCancelled, cancelReason, rs.getString("platform"))
             // A report with no booked time (a location the train was moved to) is only matched by location.
             if (scht.isEmpty()) continue
             for (key in listOfNotNull(scht, crs?.let { "$it|$scht" })) {
