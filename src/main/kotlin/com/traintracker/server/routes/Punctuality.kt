@@ -210,6 +210,9 @@ data class LeagueRow(
 )
 
 @Serializable
+data class LeagueDateRangeResponse(val minDate: String? = null, val maxDate: String? = null)
+
+@Serializable
 data class LeagueResponse(
     val days: Int,
     val fromDate: String? = null,
@@ -438,8 +441,18 @@ internal object League {
      */
     private val NOT_RANKED = listOf("LT")
 
-    fun table(days: Int, from: String, to: String): LeagueResponse = transaction {
-        val dates = queryList("SELECT date FROM punctuality_days ORDER BY date DESC LIMIT ?", listOf(days.toString())) { it.getString(1) }
+    fun dateRange(): LeagueDateRangeResponse = transaction {
+        queryFirst("SELECT MIN(date), MAX(date) FROM punctuality_days", emptyList()) {
+            LeagueDateRangeResponse(it.getString(1), it.getString(2))
+        } ?: LeagueDateRangeResponse()
+    }
+
+    fun table(days: Int, from: String, to: String, dateFrom: String? = null, dateTo: String? = null): LeagueResponse = transaction {
+        val dates = if (dateFrom != null && dateTo != null) {
+            queryList("SELECT date FROM punctuality_days WHERE date BETWEEN ? AND ? ORDER BY date DESC", listOf(dateFrom, dateTo)) { it.getString(1) }
+        } else {
+            queryList("SELECT date FROM punctuality_days ORDER BY date DESC LIMIT ?", listOf(days.toString())) { it.getString(1) }
+        }
         val window = Punctuality.SlotWindow(from, to)
         val rows = ArrayList<LeagueRow>()
         val notEnough = ArrayList<String>()
@@ -487,9 +500,24 @@ fun Route.punctualityRoutes() {
         val (from, to) = call.timeWindow()
         call.respond(dbQuery { Punctuality.summary(crs, toc, from, to) })
     }
+    get("/league-date-range") {
+        call.respond(dbQuery { League.dateRange() })
+    }
     get("/league") {
         val days = call.parameters["days"]?.toIntOrNull()?.takeIf { it in League.PERIODS } ?: Retention.DEFAULT_DAYS
         val (from, to) = call.timeWindow()
-        call.respond(dbQuery { League.table(days, from, to) })
+        val dateFrom = call.parameters["dateFrom"]
+        val dateTo = call.parameters["dateTo"]
+        if ((dateFrom == null) != (dateTo == null)) {
+            return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Both dateFrom and dateTo are required"))
+        }
+        if (dateFrom != null && dateTo != null) {
+            val start = runCatching { LocalDate.parse(dateFrom) }.getOrNull()
+            val end = runCatching { LocalDate.parse(dateTo) }.getOrNull()
+            if (start == null || end == null || start.isAfter(end)) {
+                return@get call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Invalid date range"))
+            }
+        }
+        call.respond(dbQuery { League.table(days, from, to, dateFrom, dateTo) })
     }
 }
