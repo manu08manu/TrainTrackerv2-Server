@@ -1,5 +1,7 @@
 package com.traintracker.server.routes
 
+import com.traintracker.server.database.serviceDateIfKnown
+
 import com.traintracker.server.Retention
 
 import com.traintracker.server.ReasonCodes
@@ -76,18 +78,6 @@ private fun parseTs(raw: String?): LocalDateTime? = try {
     null
 }
 
-/**
- * The service date of a TRUST train ID first seen at [ts]: the date ending in the train ID's day of month whose
- * service day (12 hours before to 36 hours after its start) contains [ts].
- */
-private fun serviceDateOf(trainId: String, ts: LocalDateTime): LocalDate? {
-    val dom = trainId.takeLast(2).toIntOrNull() ?: return null
-    val day = ts.toLocalDate()
-    return listOf(day, day.minusDays(1), day.plusDays(1)).firstOrNull { d ->
-        d.dayOfMonth == dom && !ts.isBefore(d.atStartOfDay().minusHours(12)) && ts.isBefore(d.atStartOfDay().plusHours(36))
-    }
-}
-
 /** How the service with [uid] ran on each of the last [HISTORY_DAYS] full days. */
 internal fun JdbcTransaction.serviceHistory(uid: String): ServiceHistoryResponse {
     val today = LocalDate.now()
@@ -145,7 +135,7 @@ internal fun JdbcTransaction.serviceHistory(uid: String): ServiceHistoryResponse
     // Merge train IDs (a train can be re-activated) into service days.
     val byDate = mutableMapOf<LocalDate, MutableList<Run>>()
     runs.forEach { (trainId, run) ->
-        val date = run.firstSeen?.let { serviceDateOf(trainId, it) } ?: return@forEach
+        val date = run.firstSeen?.let { serviceDateIfKnown(trainId, it) } ?: return@forEach
         byDate.getOrPut(date) { mutableListOf() } += run
     }
 

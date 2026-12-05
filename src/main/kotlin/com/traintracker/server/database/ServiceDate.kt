@@ -10,12 +10,16 @@ import java.time.LocalDateTime
  * so the answer stays the same as [ts] moves through the service day.
  * The same rule is in scripts/migrate_movements.py (SQL): keep them in step.
  */
-fun movementServiceDate(trainId: String, ts: LocalDateTime): LocalDate {
+fun serviceDateIfKnown(trainId: String, ts: LocalDateTime): LocalDate? {
+    val dom = trainId.takeLast(2).toIntOrNull() ?: return null
     val day = ts.toLocalDate()
-    val dom = trainId.takeLast(2).toIntOrNull() ?: return day
     return listOf(day, day.minusDays(1), day.plusDays(1)).firstOrNull { d ->
         d.dayOfMonth == dom &&
             !ts.isBefore(d.atStartOfDay().minusHours(12)) &&
             ts.isBefore(d.atStartOfDay().plusHours(36))
-    } ?: day
+    }
 }
+
+/** Falls back to the timestamp's calendar date if the train ID does not identify its service day. */
+fun movementServiceDate(trainId: String, ts: LocalDateTime): LocalDate =
+    serviceDateIfKnown(trainId, ts) ?: ts.toLocalDate()

@@ -1,7 +1,8 @@
 package com.traintracker.server.kafka
 
+
+import com.traintracker.server.xml.secureDocumentBuilderFactory
 import java.io.StringReader
-import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Element
 import org.xml.sax.InputSource
 
@@ -53,14 +54,7 @@ internal class LinxParser(
     private val stanoxOf: (String) -> String?,
     private val crsOf: (String) -> String?,
 ) {
-    private val dbf: DocumentBuilderFactory = DocumentBuilderFactory.newInstance().apply {
-        isNamespaceAware = false
-        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-        setFeature("http://xml.org/sax/features/external-general-entities", false)
-        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        isXIncludeAware = false
-        isExpandEntityReferences = false
-    }
+    private val dbf = secureDocumentBuilderFactory()
 
     /** Parses one message of [flow]; throws on malformed XML. */
     fun parse(flow: String, xml: String, receivedMs: Long): LinxParsed {

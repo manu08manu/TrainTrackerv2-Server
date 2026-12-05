@@ -44,6 +44,12 @@ suspend fun ApplicationCall.requireMasterAdmin(): String? {
 
 private const val PASSWORD_RULE = "Email and password (8-128 chars) required"
 
+private fun JSONObject.validUserCredentials(): Pair<String, String>? {
+    val email = optString("email", "").trim()
+    val password = optString("password", "")
+    return if (email.isNotEmpty() && password.length in 8..128) email to password else null
+}
+
 fun Route.authRoutes() {
     post("/auth/login") {
         val body = JSONObject(call.receiveText())
@@ -91,13 +97,12 @@ fun Route.authRoutes() {
             call.respond(HttpStatusCode.Forbidden, mapOf("error" to "Local access only"))
             return@post
         }
-        val body = JSONObject(call.receiveText())
-        val email = body.optString("email", "").trim()
-        val password = body.optString("password", "")
-        if (email.isEmpty() || password.length !in 8..128) {
+        val credentials = JSONObject(call.receiveText()).validUserCredentials()
+        if (credentials == null) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to PASSWORD_RULE))
             return@post
         }
+        val (email, password) = credentials
         AuthDatabase.setUser(email, password)
         call.respond(mapOf("status" to "ok", "message" to "User set: $email"))
     }
@@ -108,13 +113,12 @@ fun Route.authRoutes() {
 
     post("/admin/users") {
         if (call.requireMasterAdmin() == null) return@post
-        val body = JSONObject(call.receiveText())
-        val email = body.optString("email", "").trim()
-        val password = body.optString("password", "")
-        if (email.isEmpty() || password.length !in 8..128) {
+        val credentials = JSONObject(call.receiveText()).validUserCredentials()
+        if (credentials == null) {
             call.respond(HttpStatusCode.BadRequest, mapOf("error" to PASSWORD_RULE))
             return@post
         }
+        val (email, password) = credentials
         AuthDatabase.setUser(email, password)
         call.respond(mapOf("status" to "ok"))
     }

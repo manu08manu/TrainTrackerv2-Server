@@ -1,9 +1,10 @@
 package com.traintracker.server.kafka
 
+
+import com.traintracker.server.xml.secureDocumentBuilderFactory
 import com.traintracker.server.Config
 import com.traintracker.server.database.Allocations
 import java.io.StringReader
-import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import org.json.JSONObject
@@ -17,15 +18,7 @@ private val log = LoggerFactory.getLogger("AllocationConsumer")
 object AllocationConsumer {
     private const val TOPIC = "prod-1033-Passenger-Train-Allocation-and-Consist-1_0"
 
-    private val xmlFactory = DocumentBuilderFactory.newInstance().apply {
-        isNamespaceAware = false
-        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-        setFeature("http://xml.org/sax/features/external-general-entities", false)
-        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
-        isXIncludeAware = false
-        isExpandEntityReferences = false
-    }
+    private val xmlFactory = secureDocumentBuilderFactory()
 
     fun start(scope: CoroutineScope): Job =
         launchConsumer(scope, "Allocation", TOPIC, Config.kafkaGroupIdAllocation, log) { _, records ->

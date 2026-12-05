@@ -1,12 +1,9 @@
 package com.traintracker.server.rdm
 
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.zip.GZIPInputStream
 
 // ---------------------------------------------------------------------------
 // PIF (Planning Interface File) parser.
@@ -27,12 +24,6 @@ private fun parseDt(s: String): LocalDateTime? {
     val t = s.trim()
     if (t.isEmpty()) return null
     return try { LocalDateTime.parse(t, PIF_DT) } catch (e: Exception) { null }
-}
-
-fun openPifText(file: File): BufferedReader {
-    val raw = file.inputStream().buffered(1 shl 16)
-    val stream = if (file.name.endsWith(".gz", ignoreCase = true)) GZIPInputStream(raw, 1 shl 16) else raw
-    return BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 1 shl 16)
 }
 
 // ---- Control (PIF) record ---------------------------------------------------
@@ -168,7 +159,7 @@ object PifParser {
         val counts = LinkedHashMap<String, Int>()
         var header: PifHeader? = null
         var footer: Map<String, Int> = emptyMap()
-        openPifText(file).use { r ->
+        openUtf8Text(file).use { r ->
             var line = r.readLine()
             while (line != null) {
                 val tab = line.indexOf('\t')
@@ -213,7 +204,7 @@ object PifFiles {
     private val NAME = Regex("^PIF.*\\.txt(\\.gz)?$", RegexOption.IGNORE_CASE)
 
     fun readHeader(file: File): PifHeader? = try {
-        openPifText(file).use { it.readLine()?.let(::parsePifHeader) }
+        openUtf8Text(file).use { it.readLine()?.let(::parsePifHeader) }
     } catch (e: Exception) { null }
 
     /**

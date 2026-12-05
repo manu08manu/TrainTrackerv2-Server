@@ -1,10 +1,7 @@
 package com.traintracker.server.rdm
 
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 import java.time.LocalDate
-import java.util.zip.GZIPInputStream
 import javax.xml.stream.XMLInputFactory
 import javax.xml.stream.XMLStreamConstants
 
@@ -34,18 +31,12 @@ data class NlcEntry(
 )
 
 object NlcParser {
-    private fun openReader(file: File): BufferedReader {
-        val raw = file.inputStream().buffered(1 shl 16)
-        val stream = if (file.name.endsWith(".gz", ignoreCase = true)) GZIPInputStream(raw, 1 shl 16) else raw
-        return BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 1 shl 16)
-    }
-
     fun parse(file: File): List<NlcEntry> {
         val factory = XMLInputFactory.newFactory()
         factory.setProperty(XMLInputFactory.SUPPORT_DTD, false)
         factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
         val out = ArrayList<NlcEntry>(13_000)
-        openReader(file).use { reader ->
+        openUtf8Text(file).use { reader ->
             val xr = factory.createXMLStreamReader(reader)
             try {
                 var current: HashMap<String, String>? = null

@@ -1,5 +1,7 @@
 package com.traintracker.server.kb
 
+
+import com.traintracker.server.xml.secureDocumentBuilderFactory
 import com.traintracker.server.Config
 import java.io.StringReader
 import java.net.HttpURLConnection
@@ -8,8 +10,6 @@ import java.time.LocalDate
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
-import javax.xml.parsers.DocumentBuilder
-import javax.xml.parsers.DocumentBuilderFactory
 import kotlinx.serialization.Serializable
 import org.json.JSONArray
 import org.json.JSONObject
@@ -173,14 +173,7 @@ object KbClient {
             .trim()
     }
 
-    private fun safeDocumentBuilder(): DocumentBuilder = DocumentBuilderFactory.newInstance().apply {
-        setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-        setFeature("http://xml.org/sax/features/external-general-entities", false)
-        setFeature("http://xml.org/sax/features/external-parameter-entities", false)
-        setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false)
-        isXIncludeAware = false
-        isExpandEntityReferences = false
-    }.newDocumentBuilder()
+    private fun safeDocumentBuilder() = secureDocumentBuilderFactory().newDocumentBuilder()
 
     /** Parses XML after removing namespace prefixes and declarations, so elements are found by local name. */
     private fun parseWithoutNamespaces(xml: String): org.w3c.dom.Document {
