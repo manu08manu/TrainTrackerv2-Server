@@ -3,6 +3,8 @@ package com.traintracker.server.reference
 import com.traintracker.server.Config
 import com.traintracker.server.database.AppDatabase
 import com.traintracker.server.database.Schedules
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.greaterEq
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import java.io.File
 import java.io.FileInputStream
@@ -90,7 +92,16 @@ object ScheduleImporter {
                 } finally {
                     tmp.delete()
                 }
-                transaction { Schedules.deleteWhere { Schedules.cifOwned() } }
+                val today = LocalDate.now(java.time.ZoneOffset.UTC).toString()
+                transaction {
+                    // The flag row exists only inside this transaction, so no other connection ever sees it,
+                    // and a failed delete rolls it back with everything else.
+                    exec("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('suppress_schedule_history', '1')")
+                    // Only the rows the new full file will reload. Expired ones stay until the retention prune,
+                    // so boards and service pages for recent dates keep their timetable.
+                    Schedules.deleteWhere { Schedules.cifOwned() and (Schedules.scheduleEndDate greaterEq today) }
+                    exec("DELETE FROM app_meta WHERE key = 'suppress_schedule_history'")
+                }
                 count += CifScheduleParser.importFull(Config.SCHEDULE_CACHE)
             }
             for (update in pending) count += CifScheduleParser.applyUpdate(update)
