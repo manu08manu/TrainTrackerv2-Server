@@ -169,6 +169,25 @@ private suspend fun ApplicationCall.respondBoard(mode: BoardMode) {
     respond(BoardResponse(crs, mode.name, start, end, services))
 }
 
+/**
+ * Every call at [crs] for [date]. A window starting before 13:00 drops after-midnight calls of today's trains
+ * and adds those of yesterday's trains, as the departure and arrival boards do.
+ */
+private fun allServicesWithOvernight(crs: String, start: String, end: String, date: String): List<ServiceResponse> {
+    val early = end >= start && start.toMinutes() < 780
+    val own = enrichWithUnits(
+        queryBoard(crs, start, end, BoardMode.ALL, false, false, date, if (early) RolledFilter.EXCLUDE else RolledFilter.ANY), date
+    )
+    if (!early) return own
+    val prevDate = try {
+        LocalDate.parse(date).minusDays(1L).toString()
+    } catch (e: Exception) {
+        date
+    }
+    val overnight = enrichWithUnits(queryBoard(crs, start, end, BoardMode.ALL, false, false, prevDate, RolledFilter.ONLY), prevDate)
+    return (own + overnight).sortedBy { it.scheduledTime.toMinutes() }
+}
+
 private fun Route.boardRoutes() {
     get("/departures") { call.respondBoard(BoardMode.DEPARTURES) }
     get("/arrivals") { call.respondBoard(BoardMode.ARRIVALS) }
@@ -179,7 +198,7 @@ private fun Route.boardRoutes() {
         val offset = call.parameters["offset"]?.toIntOrNull() ?: 0
         val date = call.dateParam()
         val (start, end) = call.fromMinutes()?.let { fixedWindow(it, window) } ?: timeWindow(window, offset)
-        val services = withContext(Dispatchers.IO) { enrichWithUnits(queryBoard(crs, start, end, BoardMode.ALL, false, false, date), date) }
+        val services = withContext(Dispatchers.IO) { allServicesWithOvernight(crs, start, end, date) }
         call.respond(BoardResponse(crs, "ALL", start, end, services))
     }
     get("/toc/{code}") {
