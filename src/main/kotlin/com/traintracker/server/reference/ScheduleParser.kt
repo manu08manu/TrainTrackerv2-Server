@@ -369,9 +369,23 @@ internal object CifScheduleParser {
         }
     }
 
+    /** Reruns a batch that lost a race with a live writer (SQLITE_BUSY*). Safe: the insert is INSERT OR IGNORE, and a failed transaction commits nothing. */
+    private fun <T> retryBusy(block: () -> T): T {
+        for (attempt in 1..30) {
+            try {
+                return block()
+            } catch (e: Exception) {
+                val busy = generateSequence<Throwable>(e) { it.cause }.any { it.message?.contains("SQLITE_BUSY") == true }
+                if (!busy || attempt == 30) throw e
+                Thread.sleep(minOf(500L * attempt, 5_000L))
+            }
+        }
+        error("unreachable")
+    }
+
     private fun flushStops(stops: MutableList<ScheduleStop>, today: LocalDate): Int {
         if (stops.isEmpty()) return 0
-        val count = transaction { insertStops(stops, isVstp = false) { today.toString() } }
+        val count = retryBusy { transaction { insertStops(stops, isVstp = false) { today.toString() } } }
         stops.clear()
         return count
     }
