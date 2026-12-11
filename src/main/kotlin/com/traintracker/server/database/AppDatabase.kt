@@ -11,6 +11,8 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.ZoneOffset
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greaterEq
@@ -77,9 +79,6 @@ fun JdbcTransaction.activationsFor(uids: Collection<String>, date: String): Map<
 object AppDatabase {
     private val log = LoggerFactory.getLogger("Database")
 
-    @Volatile
-    private var statusCache: Pair<Long, StatusResponse>? = null
-
     fun init() {
         val pool = HikariDataSource(HikariConfig().apply {
             jdbcUrl = "jdbc:sqlite:${Config.sqlitePath}?busy_timeout=5000&journal_mode=WAL&synchronous=NORMAL&cache_size=-32768" +
@@ -89,6 +88,7 @@ object AppDatabase {
         })
         Database.connect(pool)
         Schema.create()
+        startStatusRefresher()
         log.info("Database ready (SQLite)")
     }
 
@@ -482,35 +482,89 @@ object AppDatabase {
     }
 
     // ---- Status --------------------------------------------------------------------------------------
+    //
+    // The dashboard polls /api/status every 30s, so this endpoint must never touch the database on the
+    // request path. One background thread recomputes the counters every 60 s and they are served from
+    // memory. Schedule counts are rescanned only when the timetable import markers change.
 
-    fun status(linxConnected: Boolean, trainLocCount: Int): StatusResponse {
-        statusCache?.let { (at, cached) ->
-            if (System.currentTimeMillis() - at < 30_000L) {
-                return cached.copy(linxConnected = linxConnected, trainLocationsCount = trainLocCount)
+    /** Everything /api/status reports except the live LINX flags. */
+    private class StatusCounts(
+        val scheduleLastImport: String? = null,
+        val scheduleCount: Int = 0,
+        val uniqueServiceCount: Int = 0,
+        val movementCount: Int = 0,
+        val movementCount24h: Int = 0,
+        val allocationsToday: Int = 0,
+        val allocationRecords: Int = 0,
+        val nameChangePendingCount: Int = 0,
+        val missingTiplocCount: Int = 0,
+        val missingTscCount: Int = 0,
+        val feedbackCount: Int = 0,
+    )
+
+    @Volatile
+    private var counts = StatusCounts()
+
+    /** Import markers the schedule counts were last computed for. */
+    private var scheduleKey: String? = null
+
+    /** One daemon thread recomputes the counters every 60 s. */
+    private fun startStatusRefresher() {
+        Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "status-refresher").apply { isDaemon = true } }
+            .scheduleWithFixedDelay(::refreshStatus, 2, 60, TimeUnit.SECONDS)
+        log.info("Status refresher started (every 60 s)")
+    }
+
+    private fun refreshStatus() {
+        try {
+            val lastDownload = getMeta("last_download_date")
+            // Schedule counts only change on import, so rescan only when the import markers change.
+            val key = "$lastDownload|${getMeta("schedule_source_mtime")}|${getMeta("schedule_update_mtime")}"
+            val same = scheduleKey == key
+            val prev = counts
+            val today = LocalDate.now().toString()
+            counts = transaction {
+                StatusCounts(
+                    scheduleLastImport = lastDownload,
+                    scheduleCount = if (same) prev.scheduleCount else count("SELECT COUNT(*) FROM schedules"),
+                    uniqueServiceCount = if (same) prev.uniqueServiceCount else count("SELECT COUNT(DISTINCT uid) FROM schedules"),
+                    // Rowid span, not COUNT(*): movements is append-only and pruned oldest-first. Two sub-selects
+                    // so SQLite uses its O(1) MIN/MAX shortcut; MAX(rowid)-MIN(rowid) in one SELECT scans the table.
+                    movementCount = count("SELECT COALESCE((SELECT MAX(rowid) FROM movements) - (SELECT MIN(rowid) FROM movements) + 1, 0)"),
+                    movementCount24h = Movements.selectAll()
+                        .where { Movements.eventTs greaterEq LocalDateTime.now().minusHours(24L) }.count().toInt(),
+                    allocationsToday = count("SELECT COUNT(DISTINCT headcode) FROM allocation_days WHERE service_date=?", listOf(today)),
+                    allocationRecords = AllocationDays.selectAll().count().toInt(),
+                    nameChangePendingCount = count("SELECT COUNT(*) FROM name_change_alerts WHERE dismissed_at IS NULL"),
+                    missingTiplocCount = count("SELECT COUNT(*) FROM missing_tiplocs"),
+                    missingTscCount = count("SELECT COUNT(*) FROM missing_tscs"),
+                    feedbackCount = count("SELECT COUNT(*) FROM feedback WHERE dismissed_at IS NULL"),
+                )
             }
+            scheduleKey = key
+        } catch (e: Exception) {
+            log.warn("Status refresh failed: ${e.message}")
         }
-        val lastDownloadDate = getMeta("last_download_date")
-        val today = LocalDate.now().toString()
-        val resp = transaction {
-            StatusResponse(
-                scheduleLastImport = lastDownloadDate,
-                linxConnected = linxConnected,
-                trainLocationsCount = trainLocCount,
-                scheduleCount = count("SELECT COUNT(*) FROM schedules"),
-                uniqueServiceCount = count("SELECT COUNT(DISTINCT uid) FROM schedules"),
-                movementCount = count("SELECT COUNT(*) FROM movements"),
-                movementCount24h = Movements.selectAll()
-                    .where { Movements.eventTs greaterEq LocalDateTime.now().minusHours(24L) }.count().toInt(),
-                allocationsToday = count("SELECT COUNT(DISTINCT headcode) FROM allocation_days WHERE service_date=?", listOf(today)),
-                allocationRecords = AllocationDays.selectAll().count().toInt(),
-                tiplocNameCount = CorpusLookup.tiplocNameCount(),
-                nameChangePendingCount = count("SELECT COUNT(*) FROM name_change_alerts WHERE dismissed_at IS NULL"),
-                missingTiplocCount = count("SELECT COUNT(*) FROM missing_tiplocs"),
-                missingTscCount = count("SELECT COUNT(*) FROM missing_tscs"),
-                feedbackCount = count("SELECT COUNT(*) FROM feedback WHERE dismissed_at IS NULL"),
-            )
-        }
-        statusCache = System.currentTimeMillis() to resp
-        return resp
+    }
+
+    /** Served entirely from memory; the only per-request values are the live LINX flags. */
+    fun status(linxConnected: Boolean, trainLocCount: Int): StatusResponse {
+        val c = counts
+        return StatusResponse(
+            scheduleLastImport = c.scheduleLastImport,
+            linxConnected = linxConnected,
+            trainLocationsCount = trainLocCount,
+            scheduleCount = c.scheduleCount,
+            uniqueServiceCount = c.uniqueServiceCount,
+            movementCount = c.movementCount,
+            movementCount24h = c.movementCount24h,
+            allocationsToday = c.allocationsToday,
+            allocationRecords = c.allocationRecords,
+            tiplocNameCount = CorpusLookup.tiplocNameCount(),
+            nameChangePendingCount = c.nameChangePendingCount,
+            missingTiplocCount = c.missingTiplocCount,
+            missingTscCount = c.missingTscCount,
+            feedbackCount = c.feedbackCount,
+        )
     }
 }
