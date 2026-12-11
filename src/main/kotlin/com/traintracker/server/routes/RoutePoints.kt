@@ -2,6 +2,7 @@ package com.traintracker.server.routes
 
 import com.traintracker.server.database.placeholders
 import com.traintracker.server.database.query
+import com.traintracker.server.reference.CorpusLookup
 import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.slf4j.LoggerFactory
 import java.time.Instant
@@ -121,7 +122,7 @@ object RoutePoints {
                     out.add(
                         CallingPointResponse(
                             tiploc = inf?.tiploc?.takeIf { it.isNotEmpty() } ?: l.stanox,
-                            crs = null,
+                            crs = inf?.tiploc?.let(CorpusLookup::crsFromTiploc),
                             name = inf?.name?.takeIf { it.isNotEmpty() },
                             scheduledTime = "",
                             platform = null,
@@ -273,7 +274,9 @@ object RoutePoints {
         val info = infoFor(seen.keys - known)
         val added = (seen - known).map { (sx, s) ->
             s to CallingPointResponse(
-                tiploc = info[sx]?.tiploc?.takeIf { it.isNotEmpty() } ?: sx, crs = null, name = info[sx]?.name?.takeIf { it.isNotEmpty() },
+                tiploc = info[sx]?.tiploc?.takeIf { it.isNotEmpty() } ?: sx,
+                crs = info[sx]?.tiploc?.let(CorpusLookup::crsFromTiploc),
+                name = info[sx]?.name?.takeIf { it.isNotEmpty() },
                 scheduledTime = "", platform = null, isPass = true, stopType = "PT",
                 actualTime = hm(s), actualDeparture = hm(s), actualDepartureSec = hms(s), isTdPoint = true,
             )
