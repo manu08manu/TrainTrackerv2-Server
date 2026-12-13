@@ -44,6 +44,7 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 fun Application.configureRoutes() {
     routing {
         pageRoutes()
+        berthRoutes()
         staticFiles("/css", File("${Config.DATA_DIR}/static/css"))
         staticFiles("/js", File("${Config.DATA_DIR}/static/js"))
         staticFiles("/icons", File("${Config.DATA_DIR}/static/icons"))
