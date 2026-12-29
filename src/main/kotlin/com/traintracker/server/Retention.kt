@@ -17,7 +17,7 @@ object Retention {
     // Everything else is kept for DAYS. Each has its own name so one can be changed on its own later.
     const val PUNCTUALITY_STORED_DAYS = DAYS
     const val MOVEMENT_DAYS = DAYS
-    const val TRAIN_ACTIVATION_DAYS = 31L
+    const val TRAIN_ACTIVATION_DAYS = 61L
     const val TD_EVENT_DAYS = DAYS
     const val ALLOCATION_DAYS = DAYS
     const val EXPIRED_SCHEDULE_DAYS = DAYS.toInt()

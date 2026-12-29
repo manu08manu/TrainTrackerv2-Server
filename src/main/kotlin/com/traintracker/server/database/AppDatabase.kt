@@ -244,12 +244,12 @@ object AppDatabase {
         try {
             transaction {
                 execUpdate(
-                    "INSERT INTO train_activations(train_id, uid, updated_at, origin_stanox) VALUES(?, ?, ?, ?) ON CONFLICT(train_id) DO UPDATE SET uid=excluded.uid, updated_at=excluded.updated_at, origin_stanox=excluded.origin_stanox",
-                    listOf(trainId, uid, utcStamp(), origin)
+                    "INSERT INTO train_activations(train_id, run_date, uid, updated_at, origin_stanox) VALUES(?, ?, ?, ?, ?) ON CONFLICT(train_id, run_date) DO UPDATE SET uid=excluded.uid, updated_at=excluded.updated_at, origin_stanox=excluded.origin_stanox",
+                    listOf(trainId, trainRunDate(trainId, LocalDate.now(ZoneOffset.UTC)), uid, utcStamp(), origin)
                 )
             }
         } catch (e: Exception) {
-            log.debug("saveTrainActivation error: ${e.message}")
+            log.warn("saveTrainActivation error: ${e.message}")
         }
     }
 
@@ -567,4 +567,14 @@ object AppDatabase {
             feedbackCount = c.feedbackCount,
         )
     }
+}
+
+/** The date nearest [ref] whose day of month ends the train ID. */
+fun trainRunDate(trainId: String, ref: LocalDate): String {
+    val day = trainId.takeLast(2).toIntOrNull()?.takeIf { it in 1..31 } ?: return ref.toString()
+    return (-1L..1L).map { ref.plusMonths(it) }
+        .filter { day <= it.lengthOfMonth() }
+        .map { it.withDayOfMonth(day) }
+        .minByOrNull { Math.abs(java.time.temporal.ChronoUnit.DAYS.between(ref, it)) }
+        ?.toString() ?: ref.toString()
 }

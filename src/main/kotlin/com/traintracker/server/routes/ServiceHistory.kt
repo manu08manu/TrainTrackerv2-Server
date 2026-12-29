@@ -1,5 +1,6 @@
 package com.traintracker.server.routes
 
+import com.traintracker.server.database.trainRunDate
 import com.traintracker.server.database.serviceDateIfKnown
 
 import com.traintracker.server.Retention
@@ -105,7 +106,7 @@ internal fun JdbcTransaction.serviceHistory(uid: String): ServiceHistoryResponse
         while (rs.next()) {
             val trainId = rs.getString(1) ?: continue
             val ts = parseTs(rs.getString(2)) ?: continue
-            val run = runs.getOrPut(trainId) { Run() }
+            val run = runs.getOrPut(trainId + "|" + trainRunDate(trainId, ts.toLocalDate())) { Run() }
             run.activated = true
             if (run.firstSeen?.isAfter(ts) != false) run.firstSeen = ts
         }
@@ -117,7 +118,7 @@ internal fun JdbcTransaction.serviceHistory(uid: String): ServiceHistoryResponse
         while (rs.next()) {
             val trainId = rs.getString("train_id") ?: continue
             val ts = parseTs(rs.getString("event_ts")) ?: continue
-            val run = runs.getOrPut(trainId) { Run() }
+            val run = runs.getOrPut(trainId + "|" + trainRunDate(trainId, ts.toLocalDate())) { Run() }
             if (run.firstSeen?.isAfter(ts) != false) run.firstSeen = ts
             if (rs.getBoolean("is_cancelled")) {
                 run.cancelled = true
@@ -135,7 +136,7 @@ internal fun JdbcTransaction.serviceHistory(uid: String): ServiceHistoryResponse
     // Merge train IDs (a train can be re-activated) into service days.
     val byDate = mutableMapOf<LocalDate, MutableList<Run>>()
     runs.forEach { (trainId, run) ->
-        val date = run.firstSeen?.let { serviceDateIfKnown(trainId, it) } ?: return@forEach
+        val date = run.firstSeen?.let { serviceDateIfKnown(trainId.substringBefore('|'), it) } ?: return@forEach
         byDate.getOrPut(date) { mutableListOf() } += run
     }
 

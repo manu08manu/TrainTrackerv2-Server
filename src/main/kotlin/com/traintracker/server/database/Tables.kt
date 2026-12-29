@@ -137,11 +137,12 @@ object SavedMaps : Table("saved_maps") {
 
 object TrainActivations : Table("train_activations") {
     val trainId = varchar("train_id", 10)
+    val runDate = varchar("run_date", 10).default("")
     val uid = varchar("uid", 10)
     val updatedAt = varchar("updated_at", 20)
     val originStanox = varchar("origin_stanox", 10).nullable()
 
-    override val primaryKey = PrimaryKey(trainId)
+    override val primaryKey = PrimaryKey(trainId, runDate)
 
     init {
         index("idx_activations_uid", false, uid)
